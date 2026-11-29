@@ -30,3 +30,8 @@ Start CI only after final changes, record its exact source privately and stop
 without polling until a completion event or owner instruction. Packaging, native
 installation and publication remain independent. Installed clients need rebuilt
 binaries to receive these dependency changes; no publication is authorized.
+
+Final graph review found compatible non-yanked replacements: async-executor
+1.14.1. Plan: select those patches through existing parent requirements,
+review the resulting lock delta and repeat only the affected audit before
+the still-unexecuted final source Preflight. No application contract changes.
