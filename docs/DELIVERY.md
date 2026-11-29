@@ -10,3 +10,20 @@ CFVigil separates four independent gates:
 Do not treat a successful package build as proof of native integration or a public artifact as verified before checksum readback. Commit-specific CI results belong in GitHub Actions, not in documentation.
 
 See [product](PRODUCT.md), [desktop smoke](NATIVE_MACHINE_GATE.md), [QA matrix](qa/MODE_B_MATRIX.md) and [distribution](DISTRIBUTION.md).
+
+## Compatible native dependency maintenance
+
+Plan before lock changes: update only affected compatible transitive patches
+selected by existing Cargo requirements. Preserve manifests, enabled features,
+application code, IPC/auth/storage contracts, CI and release identities. Review
+all lock deltas and advisory paths; no exclusions or forced major migrations.
+Keep upstream maintenance/unsoundness warnings visible when no compatible fix
+is available.
+
+After the final lock edit, run formatting and a locked graph audit, then the
+existing complete source Preflight gate once. Native installation, packaging
+and publication retain their separate acceptance. Start CI only after code
+is ready, record its exact source and stop without polling until a supported
+completion event or owner instruction. Roll back the scoped lock commit with
+an ordinary revert and re-audit. Installed clients require rebuilt binaries
+to receive these dependency changes; this work does not publish them.
