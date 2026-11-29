@@ -13,17 +13,20 @@ See [product](PRODUCT.md), [desktop smoke](NATIVE_MACHINE_GATE.md), [QA matrix](
 
 ## Compatible native dependency maintenance
 
-Plan before lock changes: update only affected compatible transitive patches
-selected by existing Cargo requirements. Preserve manifests, enabled features,
-application code, IPC/auth/storage contracts, CI and release identities. Review
-all lock deltas and advisory paths; no exclusions or forced major migrations.
-Keep upstream maintenance/unsoundness warnings visible when no compatible fix
-is available.
+Compatible Cargo lock maintenance preserves manifests, application code, enabled
+features, IPC/auth/storage contracts, CI and release identities. Cargo may unify
+broad supported transitive ranges onto already locked parser/Windows packages;
+review these graph changes and require the complete exact-source Preflight.
+No forced major or ignored advisory is permitted. Revert the scoped lock commit
+and re-audit for rollback.
 
-After the final lock edit, run formatting and a locked graph audit, then the
-existing complete source Preflight gate once. Native installation, packaging
-and publication retain their separate acceptance. Start CI only after code
-is ready, record its exact source and stop without polling until a supported
-completion event or owner instruction. Roll back the scoped lock commit with
-an ordinary revert and re-audit. Installed clients require rebuilt binaries
-to receive these dependency changes; this work does not publish them.
+The selected patch graph has zero RustSec vulnerability records. Upstream
+maintenance, glib unsoundness and yanked-package warnings remain unresolved;
+a successful audit exit does not establish complete security acceptance.
+The additional local formatting diagnostic fails on inherited source formatting;
+this lock-only change does not repair or conceal it. The existing Preflight
+remains the source gate; native compilation/tests are not locally established.
+Start CI only after final changes, record its exact source privately and stop
+without polling until a completion event or owner instruction. Packaging, native
+installation and publication remain independent. Installed clients need rebuilt
+binaries to receive these dependency changes; no publication is authorized.
