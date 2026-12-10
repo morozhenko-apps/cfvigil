@@ -1,5 +1,15 @@
 # CFVigil engineering contract
 
+## Read first
+
+- [Product](docs/PRODUCT.md)
+- [Documentation index](docs/README.md)
+- [Delivery](docs/DELIVERY.md)
+- [Distribution](docs/DISTRIBUTION.md)
+- [Roadmap](docs/ROADMAP_TO_1_0.md)
+- [QA matrix](docs/qa/MODE_B_MATRIX.md)
+
+
 This file defines the current rules for coding agents. Do not append dated task diaries, personal environment details, CI run histories or private deployment instructions here.
 
 ## Product boundary
