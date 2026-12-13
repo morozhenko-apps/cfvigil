@@ -24,6 +24,27 @@ Public verification requests must identify the CFVigil release verifier with a d
 
 Temporary CI artifacts may be deleted only after the complete public readback receipt is verified. GitHub Releases carry explanatory metadata, not duplicated installers. The website must reject malformed or unavailable release pointers rather than invent a download URL.
 
+## Shared release transport migration
+
+Preserve the tag-only protected environment, dedicated APT subkey, conditional
+R2 writes and existing download paths. Both required native package lanes must
+succeed before a read-only gate verifies the exact candidate IDs, package
+bytes, checksums and version-bound English notes. One immutable temporary
+manifest binds the tag, source revision, selected platforms, run ID and file
+digests. Delivery rechecks that manifest before any provider mutation. Temporary
+package and manifest transport expires after one day.
+
+Use `release/notes.json` with the exact version and one English user-facing
+note (1–500 Unicode characters). Keep existing installer/download links and
+unsigned-Windows disclosure as separate mandatory distribution metadata.
+Reconcile an existing text-only GitHub Release without overwriting conflicting
+metadata. Cleanup is the final stage, after R2 public byte readback and GitHub
+Release metadata readback; use exact run-owned IDs rather than artifact names
+alone. Keep signing keys, credentials and diagnostic files out of transport.
+Verify offline manifest, retry, metadata and cleanup refusal cases before
+accepting the workflow changes; native and live provider acceptance remain
+separate. Roll back only the scoped source changes, not published assets.
+
 ## Failed-publication recovery
 
 Before retrying a failed publication, retain the original platform archives and establish whether the failure affected builds, upload or public verification. Correct and regression-test the failed publisher contract before starting another publication. Complete builds need not be repeated while their original archives remain available and their source provenance is still valid.
