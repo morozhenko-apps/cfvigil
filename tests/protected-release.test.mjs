@@ -32,9 +32,10 @@ test("protected release tag validation has real GPG and dpkg prerequisites",()=>
 test("publication orders aggregate gate, R2 and GitHub metadata ahead of cleanup",()=>{
   assert.match(release,/python" scripts\/r2_release\.py/);
   assert.match(release,/--receipt "\$RUNNER_TEMP\/publication-receipt\.json"/);
-  assert.match(release,/needs: \[validate, linux, windows, build-gate, publish, github-release\]/);
+  assert.match(release,/needs: \[validate, linux, windows, build-gate, sign-apt, publish, github-release\]/);
   assert.match(release,/needs: \[validate, build-gate, publish\]/);
   assert.match(release,/needs: \[validate, linux, windows, build-gate\]/);
+  assert.match(release,/needs: \[validate, linux, windows, build-gate, sign-apt\]/);
   assert.match(release,/scripts\/cleanup-published-artifacts\.mjs/);
   assert.match(release,/name: cfvigil-release-linux/);
   assert.match(release,/name: cfvigil-release-windows/);
@@ -73,7 +74,7 @@ test("release artifact handoff paths match the verified Linux and Windows stagin
   assert.doesNotMatch(release,/\$\{\{[^}\n]+\}\}\}/);
   for (const platform of ["linux","windows"]) {
     assert.equal(release.split("\n").filter(line =>
-      line.includes("artifact-ids:") && line.includes("needs."+platform+".outputs.artifact_id")).length,2);
+      line.includes("artifact-ids:") && line.includes("needs."+platform+".outputs.artifact_id")).length,3);
     assert.ok(release.includes("runner.temp }}/release/"+platform+"/candidate.json"));
   }
   assert.match(release,/artifact-ids: \$\{\{ needs\.build-gate\.outputs\.manifest_id \}\}/);
@@ -93,4 +94,23 @@ test("GivenPublishedRelease_WhenMainlineIsInspected_ThenRetiredRecoveryCannotGra
   assert.match(release,/tags: \['v\*'\]/);
   assert.match(release,/environment: cfvigil-release/);
   assert.doesNotMatch(release,/release-recovery|workflow_dispatch:/);
+});
+
+
+test("signed APT retry transport is public metadata only and signing credentials stay isolated",()=>{
+  const sign=release.slice(release.indexOf("\n  sign-apt:"),release.indexOf("\n  publish:"));
+  const publish=release.slice(release.indexOf("\n  publish:"),release.indexOf("\n  github-release:"));
+  assert.match(sign,/environment: cfvigil-release/);
+  assert.match(sign,/CFVIGIL_APT_SIGNING_SUBKEY_BASE64/);
+  assert.doesNotMatch(sign,/CFVIGIL_R2_ACCESS_KEY_ID|CFVIGIL_R2_SECRET_ACCESS_KEY/);
+  assert.match(sign,/scripts\/signed_apt_transport\.py freeze/);
+  const names=[...sign.matchAll(/^\s+\$\{\{ runner\.temp \}\}\/signed-apt\/(.+)$/gm)].map(x=>x[1]).sort();
+  assert.deepEqual(names,["InRelease","Packages","Packages.gz","cfvigil-archive-keyring.gpg"]);
+  assert.match(sign,/retention-days: 1/);
+  assert.match(publish,/environment: cfvigil-release/);
+  assert.match(publish,/artifact-ids: \$\{\{ needs\.sign-apt\.outputs\.artifact_id \}\}/);
+  assert.match(publish,/scripts\/signed_apt_transport\.py restore/);
+  assert.doesNotMatch(publish,/SIGNING_SUBKEY_BASE64|SUBKEY_PASSPHRASE|gpg --homedir/);
+  assert.ok(publish.indexOf("scripts/signed_apt_transport.py restore")<publish.indexOf("scripts/r2_release.py"));
+  assert.match(release,/APT_ID: \$\{\{ needs\.sign-apt\.outputs\.artifact_id \}\}/);
 });
