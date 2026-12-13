@@ -144,7 +144,7 @@ export async function deleteExactReleaseArtifacts(receipt, expected, token, requ
       expected.version !== receipt.version || expected.metadata !== "accepted") {
     throw Error("Missing exact release cleanup authority");
   }
-  const names = new Set([...NAMES, "cfvigil-release-manifest"]);
+  const names = new Set([...NAMES, "cfvigil-release-manifest", "cfvigil-release-apt"]);
   const ids = expected.ids;
   if (!ids || Object.keys(ids).length !== names.size ||
       [...names].some(name => !Number.isSafeInteger(ids[name]) || ids[name] < 1) ||
@@ -203,7 +203,8 @@ async function main() {
     ids: {
       "cfvigil-release-linux": Number(process.env.LINUX_ID),
       "cfvigil-release-windows": Number(process.env.WINDOWS_ID),
-      "cfvigil-release-manifest": Number(process.env.MANIFEST_ID)
+      "cfvigil-release-manifest": Number(process.env.MANIFEST_ID),
+      "cfvigil-release-apt": Number(process.env.APT_ID)
     }
   };
   const removed = await deleteExactReleaseArtifacts(receipt, expected, process.env.GH_TOKEN);
