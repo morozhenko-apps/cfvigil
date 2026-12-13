@@ -400,6 +400,15 @@ def upload(client, key, file, immutable, expected_latest=_NO_SNAPSHOT):
         raise ValueError("Private R2 readback failed")
 
 
+def unique_pointer_fields(pairs):
+    result = {}
+    for key, value in pairs:
+        if key in result:
+            raise ValueError("Duplicate existing latest pointer field")
+        result[key] = value
+    return result
+
+
 def current_pointer(client, snapshot):
     if snapshot is None:
         return None
@@ -410,14 +419,36 @@ def current_pointer(client, snapshot):
         data.extend(part)
         if len(data) > 65536:
             raise ValueError("Oversized existing latest pointer")
-    row = json.loads(data)
-    if (not isinstance(row, dict) or row.get("schema") != 1
+    row = json.loads(data, object_pairs_hook=unique_pointer_fields)
+    if (not isinstance(row, dict) or set(row) != {"schema", "product", "version", "tag", "commit", "files"}
+            or type(row.get("schema")) is not int or row["schema"] != 1
             or row.get("product") != "CFVigil"
             or not isinstance(row.get("version"), str) or not VERSION.fullmatch(row["version"])
             or row.get("tag") != "v" + row["version"]
             or not isinstance(row.get("commit"), str) or not COMMIT.fullmatch(row["commit"])
             or not isinstance(row.get("files"), dict)):
         raise ValueError("Invalid existing latest pointer")
+    version = row["version"]
+    expected = {
+        "linux": {"deb": f"linux/cfvigil_{version}_amd64.deb",
+                  "appimage": f"linux/CFVigil-{version}-linux-x64.AppImage"},
+        "windows": {"installer": f"windows/CFVigil-Setup-{version}-win-x64.exe"},
+    }
+    files = row["files"]
+    if set(files) != set(expected):
+        raise ValueError("Invalid existing pointer platform set")
+    for platform, entries in expected.items():
+        group = files[platform]
+        if not isinstance(group, dict) or set(group) != set(entries):
+            raise ValueError("Invalid existing pointer package set")
+        for kind, relative in entries.items():
+            item = group[kind]
+            if (not isinstance(item, dict) or set(item) != {"url", "sha256", "size"}
+                    or item["url"] != BASE + relative
+                    or not isinstance(item["sha256"], str)
+                    or not re.fullmatch(r"[a-f0-9]{64}", item["sha256"])
+                    or type(item["size"]) is not int or not 0 < item["size"] <= 350 * 1024 * 1024):
+                raise ValueError("Invalid existing pointer package identity")
     return row
 
 
