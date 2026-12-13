@@ -29,16 +29,17 @@ test("protected release tag validation has real GPG and dpkg prerequisites",()=>
   assert.ok(install >= 0 && verify > install,"real signed-APT integration dependencies must precede tag validation");
 });
 
-test("publication orders R2 readback ahead of cleanup and text-only GitHub release",()=>{
+test("publication orders aggregate gate, R2 and GitHub metadata ahead of cleanup",()=>{
   assert.match(release,/python" scripts\/r2_release\.py/);
   assert.match(release,/--receipt "\$RUNNER_TEMP\/publication-receipt\.json"/);
-  assert.match(release,/needs: \[validate, linux, windows, publish\]/);
-  assert.match(release,/needs: \[validate, publish, cleanup\]/);
+  assert.match(release,/needs: \[validate, linux, windows, build-gate, publish, github-release\]/);
+  assert.match(release,/needs: \[validate, build-gate, publish\]/);
+  assert.match(release,/needs: \[validate, linux, windows, build-gate\]/);
   assert.match(release,/scripts\/cleanup-published-artifacts\.mjs/);
   assert.match(release,/name: cfvigil-release-linux/);
   assert.match(release,/name: cfvigil-release-windows/);
   assert.match(release,/retention-days: 1/);
-  assert.match(release,/gh release create/);
+  assert.match(release,/scripts\/github_release_metadata\.py/);
   assert.doesNotMatch(release,/gh release upload|gh release create.*\*\.deb/);
 });
 
@@ -70,15 +71,16 @@ test("release artifact handoff paths match the verified Linux and Windows stagin
   // GitHub interpolates double-braced expressions; any trailing brace is a
   // literal path character and silently breaks artifact upload/download.
   assert.doesNotMatch(release,/\$\{\{[^}\n]+\}\}\}/);
-  const handoffPaths = [...release.matchAll(/^\s*path: (\$\{\{ runner\.temp \}\}\/release\/(?:linux|windows)(?:\/\*)?)\s*$/gm)]
-    .map(match => match[1]).sort();
-  assert.deepEqual(handoffPaths, [
-    "${{ runner.temp }}/release/linux",
-    "${{ runner.temp }}/release/linux/*",
-    "${{ runner.temp }}/release/windows",
-    "${{ runner.temp }}/release/windows/*"
-  ]);
-  assert.equal(release.split("\n").filter(line => /^\s*path:.*runner\.temp/.test(line)).length, 4);
+  for (const platform of ["linux","windows"]) {
+    assert.equal(release.split("\n").filter(line =>
+      line.includes("artifact-ids:") && line.includes("needs."+platform+".outputs.artifact_id")).length,2);
+    assert.ok(release.includes("runner.temp }}/release/"+platform+"/candidate.json"));
+  }
+  assert.match(release,/artifact-ids: \$\{\{ needs\.build-gate\.outputs\.manifest_id \}\}/);
+  assert.match(release,/scripts\/release_transport\.py create/);
+  assert.match(release,/scripts\/release_transport\.py verify/);
+  assert.match(release,/METADATA_ACCEPTANCE: \$\{\{ needs\.github-release\.outputs\.acceptance \}\}/);
+  assert.doesNotMatch(release,/path:.*release\/(?:linux|windows)\/\*/);
   assert.match(release,/--target "\$RUNNER_TEMP\/release\/linux"/);
   assert.match(release,/--target "\$folder"/);
 });
