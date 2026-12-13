@@ -35,6 +35,7 @@ jobs:
           git fetch --no-tags origin main
           test "$(git rev-parse HEAD)" = "$(git rev-parse origin/main^{commit})"
           node scripts/candidate-version.mjs --check-tag "$RELEASE_TAG"
+          python3 scripts/release_transport.py notes --version "${RELEASE_TAG#v}"
           node scripts/check-icon-assets.mjs
           cargo metadata --locked --format-version 1 --no-deps >/dev/null
           node --test tests/*.test.mjs
@@ -45,6 +46,8 @@ jobs:
     needs: validate
     runs-on: ubuntu-24.04
     timeout-minutes: 110
+    outputs:
+      artifact_id: ${{ steps.transfer.outputs.artifact-id }}
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # actions/checkout@v7.0.1
         with: {persist-credentials: false}
@@ -68,10 +71,16 @@ jobs:
           node scripts/candidate-assets.mjs collect \
             --source target/release/bundle --target "$RUNNER_TEMP/release/linux"
           ( cd "$RUNNER_TEMP/release/linux" && sha256sum -c ./*.sha256 )
-      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # actions/upload-artifact@v7.0.2
+      - id: transfer
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # actions/upload-artifact@v7.0.2
         with:
           name: cfvigil-release-linux
-          path: ${{ runner.temp }}/release/linux/*
+          path: |
+            ${{ runner.temp }}/release/linux/candidate.json
+            ${{ runner.temp }}/release/linux/cfvigil_${{ needs.validate.outputs.version }}_amd64.deb
+            ${{ runner.temp }}/release/linux/cfvigil_${{ needs.validate.outputs.version }}_amd64.deb.sha256
+            ${{ runner.temp }}/release/linux/CFVigil-${{ needs.validate.outputs.version }}-linux-x64.AppImage
+            ${{ runner.temp }}/release/linux/CFVigil-${{ needs.validate.outputs.version }}-linux-x64.AppImage.sha256
           if-no-files-found: error
           retention-days: 1
 
@@ -79,6 +88,8 @@ jobs:
     needs: validate
     runs-on: windows-2025
     timeout-minutes: 110
+    outputs:
+      artifact_id: ${{ steps.transfer.outputs.artifact-id }}
     defaults:
       run:
         shell: pwsh
@@ -108,38 +119,109 @@ jobs:
           $exe=Get-ChildItem $folder -Filter "*.exe"
           if ($exe.Count -ne 1) { throw "Unexpected NSIS installer count" }
           if ((Get-AuthenticodeSignature $exe[0].FullName).Status -ne "NotSigned") { throw "Unexpected NSIS signing status" }
-      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # actions/upload-artifact@v7.0.2
+      - id: transfer
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # actions/upload-artifact@v7.0.2
         with:
           name: cfvigil-release-windows
-          path: ${{ runner.temp }}/release/windows/*
+          path: |
+            ${{ runner.temp }}/release/windows/candidate.json
+            ${{ runner.temp }}/release/windows/CFVigil-Setup-${{ needs.validate.outputs.version }}-win-x64.exe
+            ${{ runner.temp }}/release/windows/CFVigil-Setup-${{ needs.validate.outputs.version }}-win-x64.exe.sha256
           if-no-files-found: error
           retention-days: 1
 
-  publish:
+  build-gate:
     needs: [validate, linux, windows]
+    runs-on: ubuntu-24.04
+    timeout-minutes: 15
+    permissions:
+      contents: read
+      actions: read
+    outputs:
+      manifest_id: ${{ steps.transfer.outputs.artifact-id }}
+      manifest_sha256: ${{ steps.freeze.outputs.sha256 }}
+    env:
+      VERSION: ${{ needs.validate.outputs.version }}
+      LINUX_ID: ${{ needs.linux.outputs.artifact_id }}
+      WINDOWS_ID: ${{ needs.windows.outputs.artifact_id }}
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # actions/checkout@v7.0.1
+        with: {fetch-depth: 0, persist-credentials: false}
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # actions/download-artifact@v8.0.2
+        with:
+          artifact-ids: ${{ needs.linux.outputs.artifact_id }}
+          path: ${{ runner.temp }}/release/linux
+          merge-multiple: true
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # actions/download-artifact@v8.0.2
+        with:
+          artifact-ids: ${{ needs.windows.outputs.artifact_id }}
+          path: ${{ runner.temp }}/release/windows
+          merge-multiple: true
+      - name: Freeze all selected platform files and release notes
+        id: freeze
+        run: |
+          set -euo pipefail
+          umask 077
+          git fetch --no-tags origin main
+          test "$(git rev-parse HEAD)" = "$(git rev-parse origin/main^{commit})"
+          mkdir "$RUNNER_TEMP/frozen"
+          python3 scripts/release_transport.py create --version "$VERSION" --revision "$GITHUB_SHA" \
+            --run-id "$GITHUB_RUN_ID" --linux-id "$LINUX_ID" --windows-id "$WINDOWS_ID" \
+            --release "$RUNNER_TEMP/release" --manifest "$RUNNER_TEMP/frozen/manifest.json"
+          echo "sha256=$(sha256sum "$RUNNER_TEMP/frozen/manifest.json" | cut -d ' ' -f1)" >> "$GITHUB_OUTPUT"
+      - name: Retain temporary immutable manifest
+        id: transfer
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # actions/upload-artifact@v7.0.2
+        with:
+          name: cfvigil-release-manifest
+          path: ${{ runner.temp }}/frozen/manifest.json
+          retention-days: 1
+          if-no-files-found: error
+
+  publish:
+    needs: [validate, linux, windows, build-gate]
     runs-on: ubuntu-24.04
     timeout-minutes: 90
     environment: cfvigil-release
     permissions:
       contents: read
+      actions: read
     outputs:
       receipt: ${{ steps.publish.outputs.receipt }}
     env:
       VERSION: ${{ needs.validate.outputs.version }}
+      LINUX_ID: ${{ needs.linux.outputs.artifact_id }}
+      WINDOWS_ID: ${{ needs.windows.outputs.artifact_id }}
+      MANIFEST_SHA: ${{ needs.build-gate.outputs.manifest_sha256 }}
       APPROVED_TAG: ${{ vars.CFVIGIL_RELEASE_APPROVED_TAG }}
       CFVIGIL_APT_FINGERPRINT: ${{ vars.CFVIGIL_APT_FINGERPRINT }}
       CFVIGIL_R2_ACCOUNT_ID: ${{ vars.CFVIGIL_R2_ACCOUNT_ID }}
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # actions/checkout@v7.0.1
-        with: {persist-credentials: false}
+        with: {fetch-depth: 0, persist-credentials: false}
       - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # actions/download-artifact@v8.0.2
         with:
-          name: cfvigil-release-linux
+          artifact-ids: ${{ needs.linux.outputs.artifact_id }}
           path: ${{ runner.temp }}/release/linux
+          merge-multiple: true
       - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # actions/download-artifact@v8.0.2
         with:
-          name: cfvigil-release-windows
+          artifact-ids: ${{ needs.windows.outputs.artifact_id }}
           path: ${{ runner.temp }}/release/windows
+          merge-multiple: true
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # actions/download-artifact@v8.0.2
+        with:
+          artifact-ids: ${{ needs.build-gate.outputs.manifest_id }}
+          path: ${{ runner.temp }}/frozen
+          merge-multiple: true
+      - name: Reverify frozen release inputs and remote main
+        run: |
+          set -euo pipefail
+          git fetch --no-tags origin main
+          test "$(git rev-parse HEAD)" = "$(git rev-parse origin/main^{commit})"
+          python3 scripts/release_transport.py verify --version "$VERSION" --revision "$GITHUB_SHA" \
+            --run-id "$GITHUB_RUN_ID" --linux-id "$LINUX_ID" --windows-id "$WINDOWS_ID" \
+            --release "$RUNNER_TEMP/release" --manifest "$RUNNER_TEMP/frozen/manifest.json" --sha "$MANIFEST_SHA"
       - name: Require explicit owner release approval and dedicated environment
         run: |
           set -euo pipefail
@@ -188,6 +270,9 @@ jobs:
           CFVIGIL_R2_SECRET_ACCESS_KEY: ${{ secrets.CFVIGIL_R2_SECRET_ACCESS_KEY }}
         run: |
           set -euo pipefail
+          python3 scripts/release_transport.py verify --version "$VERSION" --revision "$GITHUB_SHA" \
+            --run-id "$GITHUB_RUN_ID" --linux-id "$LINUX_ID" --windows-id "$WINDOWS_ID" \
+            --release "$RUNNER_TEMP/release" --manifest "$RUNNER_TEMP/frozen/manifest.json" --sha "$MANIFEST_SHA"
           "$RUNNER_TEMP/release-python/bin/python" scripts/r2_release.py \
             --release "$RUNNER_TEMP/release" --apt "$RUNNER_TEMP/apt" \
             --version "$VERSION" --commit "$GITHUB_SHA" --run-id "$GITHUB_RUN_ID" \
@@ -203,8 +288,30 @@ jobs:
           fi
           rm -rf "$RUNNER_TEMP/private"
 
+  github-release:
+    needs: [validate, build-gate, publish]
+    runs-on: ubuntu-24.04
+    permissions:
+      contents: write
+    outputs:
+      acceptance: ${{ steps.metadata.outputs.acceptance }}
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # actions/checkout@v7.0.1
+        with: {fetch-depth: 0, persist-credentials: false}
+      - name: Reconcile text-only GitHub Release and verify exact metadata
+        id: metadata
+        env:
+          GH_TOKEN: ${{ github.token }}
+          VERSION: ${{ needs.validate.outputs.version }}
+        run: |
+          set -euo pipefail
+          git fetch --no-tags origin main
+          test "$(git rev-parse HEAD)" = "$(git rev-parse origin/main^{commit})"
+          python3 scripts/github_release_metadata.py --repository "$GITHUB_REPOSITORY" --version "$VERSION"
+          echo "acceptance=accepted" >> "$GITHUB_OUTPUT"
+
   cleanup:
-    needs: [validate, linux, windows, publish]
+    needs: [validate, linux, windows, build-gate, publish, github-release]
     runs-on: ubuntu-24.04
     timeout-minutes: 15
     permissions:
@@ -219,25 +326,14 @@ jobs:
         env:
           RECEIPT_BASE64: ${{ needs.publish.outputs.receipt }}
           GH_TOKEN: ${{ github.token }}
+          VERSION: ${{ needs.validate.outputs.version }}
+          LINUX_ID: ${{ needs.linux.outputs.artifact_id }}
+          WINDOWS_ID: ${{ needs.windows.outputs.artifact_id }}
+          MANIFEST_ID: ${{ needs.build-gate.outputs.manifest_id }}
+          METADATA_ACCEPTANCE: ${{ needs.github-release.outputs.acceptance }}
         run: |
           set -euo pipefail
           [[ -n "$RECEIPT_BASE64" ]]
           printf '%s' "$RECEIPT_BASE64" | base64 --decode > "$RUNNER_TEMP/receipt.json"
           node scripts/cleanup-published-artifacts.mjs --verified-receipt "$RUNNER_TEMP/receipt.json"
           rm -f "$RUNNER_TEMP/receipt.json"
-
-  github-release:
-    needs: [validate, publish, cleanup]
-    runs-on: ubuntu-24.04
-    permissions:
-      contents: write
-    steps:
-      - name: Text-only GitHub Release with CFVigil R2 download links
-        env:
-          GH_TOKEN: ${{ github.token }}
-          VERSION: ${{ needs.validate.outputs.version }}
-        run: |
-          set -euo pipefail
-          gh release create "$GITHUB_REF_NAME" --repo "$GITHUB_REPOSITORY" \
-            --verify-tag --title "CFVigil $GITHUB_REF_NAME" \
-            --notes "CFVigil $VERSION. Linux DEB: https://download.morozhenko.com/dist/CFVigil/linux/cfvigil_${VERSION}_amd64.deb . Linux AppImage: https://download.morozhenko.com/dist/CFVigil/linux/CFVigil-${VERSION}-linux-x64.AppImage . Windows installer: https://download.morozhenko.com/dist/CFVigil/windows/CFVigil-Setup-${VERSION}-win-x64.exe . Flat signed APT: https://download.morozhenko.com/dist/CFVigil/linux/ (distribution ./). Latest verified release manifest: https://download.morozhenko.com/dist/CFVigil/latest.json . Windows NSIS is unsigned. Verify SHA256 before installation. No GitHub binary attachments."
