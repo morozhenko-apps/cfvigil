@@ -61,6 +61,13 @@ test("Mode B identity: installed package name and download URLs remain backward-
   assert.match(linux,/Icon= must be a safe themed icon name/);
   assert.match(linux,/name !== "cfvigil"/);
   assert.match(windows,/CFVigil-Setup-\$\{version\}-win-x64\.exe/);
-  assert.match(release,/download\.morozhenko\.com\/dist\/CFVigil\//);
-  assert.doesNotMatch(release,/dist\/CFVigilDesktop/);
+  const publisher=read("scripts/r2_release.py");
+  const metadata=read("scripts/github_release_metadata.py");
+  assert.match(release,/scripts\/github_release_metadata\.py/);
+  assert.match(publisher,/PREFIX = "dist\/CFVigil\/"/);
+  assert.match(publisher,/BASE = "https:\/\/download\.morozhenko\.com\/" \+ PREFIX/);
+  assert.match(metadata,/from r2_release import VERSION, BASE/);
+  assert.match(metadata,/\{BASE\}linux\/cfvigil_\{version\}_amd64\.deb/);
+  assert.match(metadata,/\{BASE\}windows\/CFVigil-Setup-\{version\}-win-x64\.exe/);
+  assert.doesNotMatch(release+publisher+metadata,/dist\/CFVigilDesktop/);
 });
