@@ -402,6 +402,43 @@ class PublicationFixture(unittest.TestCase):
         self.assertIn(release.PREFIX + "linux/InRelease", client.objects)
         self.assertFalse(destination.exists())
 
+    def test_same_version_retry_reconciles_exact_bytes_without_writes(self):
+        client, _, destination = self.offline_publication()
+        initial = list(client.writes)
+        destination.unlink()
+        (destination.parent / "cfvigil-latest-publish.json").unlink()
+        _, _, destination = self.offline_publication(client_override=client)
+        self.assertEqual(client.writes, initial)
+        self.assertTrue(destination.exists())
+
+    def test_accepted_release_conflict_or_downgrade_blocks_writes(self):
+        for case in ("newer", "wrong-commit", "changed-metadata"):
+            with self.subTest(case=case):
+                client = UploadSafetyTests.FakeS3()
+                _, _, destination = self.offline_publication(client_override=client)
+                destination.unlink()
+                (destination.parent / "cfvigil-latest-publish.json").unlink()
+                key = release.PREFIX + "latest.json"
+                row = json.loads(client.objects[key][0])
+                if case == "newer":
+                    row.update(version="9.0.0", tag="v9.0.0")
+                elif case == "wrong-commit":
+                    row["commit"] = "b" * 40
+                else:
+                    # Even a valid same-version source does not authorize
+                    # replacing already-published signed metadata bytes.
+                    item = release.PREFIX + "linux/InRelease"
+                    client.objects[item] = (b"other signed data", {"sha256": sha(b"other signed data")})
+                if case != "changed-metadata":
+                    data = json.dumps(row).encode()
+                    client.objects[key] = (data, {"sha256": sha(data)})
+                before = list(client.writes)
+                with self.assertRaises(ValueError):
+                    self.offline_publication(client_override=client)
+                self.assertEqual(client.writes, before)
+                self.assertFalse(destination.exists())
+                (destination.parent / "cfvigil-latest-publish.json").unlink(missing_ok=True)
+
     def test_receipt_cannot_be_emitted_with_missing_credentials(self):
         with self.assertRaisesRegex(ValueError, "credentials"):
             release.publish(self.bundle, self.apt, VERSION, COMMIT, 10,
@@ -609,8 +646,11 @@ class UploadSafetyTests(unittest.TestCase):
                 raise AssertionError("Stream length mismatch")
             self.writes.append((Bucket, Key, options))
             self.objects[Key] = (content, options["Metadata"])
-        def get_object(self, Bucket, Key):
-            return {"Body":UploadSafetyTests.Body(self.objects[Key][0])}
+        def get_object(self, Bucket, Key, **options):
+            data = self.objects[Key][0]
+            if "IfMatch" in options and options["IfMatch"] != '"' + sha(data) + '"':
+                raise UploadSafetyTests.PreconditionFailed()
+            return {"Body":UploadSafetyTests.Body(data)}
 
     def setUp(self):
         self.temp = tempfile.TemporaryDirectory()

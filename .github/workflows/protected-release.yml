@@ -178,16 +178,17 @@ jobs:
           retention-days: 1
           if-no-files-found: error
 
-  publish:
+  sign-apt:
     needs: [validate, linux, windows, build-gate]
     runs-on: ubuntu-24.04
-    timeout-minutes: 90
+    timeout-minutes: 30
     environment: cfvigil-release
     permissions:
       contents: read
       actions: read
     outputs:
-      receipt: ${{ steps.publish.outputs.receipt }}
+      artifact_id: ${{ steps.transfer.outputs.artifact-id }}
+      snapshot_sha256: ${{ steps.freeze.outputs.sha256 }}
     env:
       VERSION: ${{ needs.validate.outputs.version }}
       LINUX_ID: ${{ needs.linux.outputs.artifact_id }}
@@ -195,7 +196,6 @@ jobs:
       MANIFEST_SHA: ${{ needs.build-gate.outputs.manifest_sha256 }}
       APPROVED_TAG: ${{ vars.CFVIGIL_RELEASE_APPROVED_TAG }}
       CFVIGIL_APT_FINGERPRINT: ${{ vars.CFVIGIL_APT_FINGERPRINT }}
-      CFVIGIL_R2_ACCOUNT_ID: ${{ vars.CFVIGIL_R2_ACCOUNT_ID }}
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # actions/checkout@v7.0.1
         with: {fetch-depth: 0, persist-credentials: false}
@@ -227,12 +227,8 @@ jobs:
           set -euo pipefail
           [[ -n "$APPROVED_TAG" && "$APPROVED_TAG" = "$GITHUB_REF_NAME" ]]
           [[ "$CFVIGIL_APT_FINGERPRINT" =~ ^[a-fA-F0-9]{40}$ ]]
-          [[ "$CFVIGIL_R2_ACCOUNT_ID" =~ ^[a-f0-9]{32}$ ]]
           sudo apt-get update
           sudo apt-get install -y --no-install-recommends dpkg-dev gnupg gpgv
-          python3 -m venv "$RUNNER_TEMP/release-python"
-          "$RUNNER_TEMP/release-python/bin/pip" install --no-cache-dir \
-            -r scripts/requirements-release.txt
           umask 077
           mkdir -p "$RUNNER_TEMP/private/gnupg"
           chmod 700 "$RUNNER_TEMP/private/gnupg"
@@ -263,6 +259,96 @@ jobs:
             --gpg-home "$RUNNER_TEMP/private/gnupg" \
             --fingerprint "$CFVIGIL_APT_FINGERPRINT" \
             --passphrase-file "$RUNNER_TEMP/private/passphrase"
+      - name: Freeze public signed APT metadata without private signing material
+        id: freeze
+        run: |
+          set -euo pipefail
+          python3 scripts/signed_apt_transport.py freeze --version "$VERSION" \
+            --release "$RUNNER_TEMP/release" --apt "$RUNNER_TEMP/apt" \
+            --snapshot "$RUNNER_TEMP/signed-apt" >> "$GITHUB_OUTPUT"
+      - name: Transfer exact public signed metadata
+        id: transfer
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # actions/upload-artifact@v7.0.2
+        with:
+          name: cfvigil-release-apt
+          path: |
+            ${{ runner.temp }}/signed-apt/Packages
+            ${{ runner.temp }}/signed-apt/Packages.gz
+            ${{ runner.temp }}/signed-apt/InRelease
+            ${{ runner.temp }}/signed-apt/cfvigil-archive-keyring.gpg
+          retention-days: 1
+          if-no-files-found: error
+      - name: Destroy temporary GPG secret materials
+        if: always()
+        run: |
+          if [[ -d "$RUNNER_TEMP/private/gnupg" ]]; then
+            gpgconf --homedir "$RUNNER_TEMP/private/gnupg" --kill gpg-agent || true
+          fi
+          rm -rf "$RUNNER_TEMP/private"
+
+
+  publish:
+    needs: [validate, linux, windows, build-gate, sign-apt]
+    runs-on: ubuntu-24.04
+    timeout-minutes: 90
+    environment: cfvigil-release
+    permissions:
+      contents: read
+      actions: read
+    outputs:
+      receipt: ${{ steps.publish.outputs.receipt }}
+    env:
+      VERSION: ${{ needs.validate.outputs.version }}
+      LINUX_ID: ${{ needs.linux.outputs.artifact_id }}
+      WINDOWS_ID: ${{ needs.windows.outputs.artifact_id }}
+      MANIFEST_SHA: ${{ needs.build-gate.outputs.manifest_sha256 }}
+      APPROVED_TAG: ${{ vars.CFVIGIL_RELEASE_APPROVED_TAG }}
+      APT_SHA: ${{ needs.sign-apt.outputs.snapshot_sha256 }}
+      CFVIGIL_R2_ACCOUNT_ID: ${{ vars.CFVIGIL_R2_ACCOUNT_ID }}
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # actions/checkout@v7.0.1
+        with: {fetch-depth: 0, persist-credentials: false}
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # actions/download-artifact@v8.0.2
+        with:
+          artifact-ids: ${{ needs.linux.outputs.artifact_id }}
+          path: ${{ runner.temp }}/release/linux
+          merge-multiple: true
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # actions/download-artifact@v8.0.2
+        with:
+          artifact-ids: ${{ needs.windows.outputs.artifact_id }}
+          path: ${{ runner.temp }}/release/windows
+          merge-multiple: true
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # actions/download-artifact@v8.0.2
+        with:
+          artifact-ids: ${{ needs.build-gate.outputs.manifest_id }}
+          path: ${{ runner.temp }}/frozen
+          merge-multiple: true
+      - name: Reverify frozen release inputs and remote main
+        run: |
+          set -euo pipefail
+          git fetch --no-tags origin main
+          test "$(git rev-parse HEAD)" = "$(git rev-parse origin/main^{commit})"
+          python3 scripts/release_transport.py verify --version "$VERSION" --revision "$GITHUB_SHA" \
+            --run-id "$GITHUB_RUN_ID" --linux-id "$LINUX_ID" --windows-id "$WINDOWS_ID" \
+            --release "$RUNNER_TEMP/release" --manifest "$RUNNER_TEMP/frozen/manifest.json" --sha "$MANIFEST_SHA"
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # actions/download-artifact@v8.0.2
+        with:
+          artifact-ids: ${{ needs.sign-apt.outputs.artifact_id }}
+          path: ${{ runner.temp }}/signed-apt
+          merge-multiple: true
+      - name: Require explicit owner release approval and verify signed APT snapshot
+        run: |
+          set -euo pipefail
+          [[ -n "$APPROVED_TAG" && "$APPROVED_TAG" = "$GITHUB_REF_NAME" ]]
+          [[ "$CFVIGIL_R2_ACCOUNT_ID" =~ ^[a-f0-9]{32}$ ]]
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends dpkg-dev gnupg gpgv
+          python3 -m venv "$RUNNER_TEMP/release-python"
+          "$RUNNER_TEMP/release-python/bin/pip" install --no-cache-dir \
+            -r scripts/requirements-release.txt
+          python3 scripts/signed_apt_transport.py restore --version "$VERSION" \
+            --release "$RUNNER_TEMP/release" --apt "$RUNNER_TEMP/apt" \
+            --snapshot "$RUNNER_TEMP/signed-apt" --sha "$APT_SHA"
       - name: Publish flat CFVigil objects into app-dist; verify public bytes
         id: publish
         env:
@@ -280,13 +366,6 @@ jobs:
           printf 'receipt=' >> "$GITHUB_OUTPUT"
           base64 -w0 "$RUNNER_TEMP/publication-receipt.json" >> "$GITHUB_OUTPUT"
           printf '\n' >> "$GITHUB_OUTPUT"
-      - name: Destroy temporary GPG secret materials
-        if: always()
-        run: |
-          if [[ -d "$RUNNER_TEMP/private/gnupg" ]]; then
-            gpgconf --homedir "$RUNNER_TEMP/private/gnupg" --kill gpg-agent || true
-          fi
-          rm -rf "$RUNNER_TEMP/private"
 
   github-release:
     needs: [validate, build-gate, publish]
@@ -311,7 +390,7 @@ jobs:
           echo "acceptance=accepted" >> "$GITHUB_OUTPUT"
 
   cleanup:
-    needs: [validate, linux, windows, build-gate, publish, github-release]
+    needs: [validate, linux, windows, build-gate, sign-apt, publish, github-release]
     runs-on: ubuntu-24.04
     timeout-minutes: 15
     permissions:
@@ -330,6 +409,7 @@ jobs:
           LINUX_ID: ${{ needs.linux.outputs.artifact_id }}
           WINDOWS_ID: ${{ needs.windows.outputs.artifact_id }}
           MANIFEST_ID: ${{ needs.build-gate.outputs.manifest_id }}
+          APT_ID: ${{ needs.sign-apt.outputs.artifact_id }}
           METADATA_ACCEPTANCE: ${{ needs.github-release.outputs.acceptance }}
         run: |
           set -euo pipefail

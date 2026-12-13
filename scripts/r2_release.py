@@ -400,6 +400,74 @@ def upload(client, key, file, immutable, expected_latest=_NO_SNAPSHOT):
         raise ValueError("Private R2 readback failed")
 
 
+def unique_pointer_fields(pairs):
+    result = {}
+    for key, value in pairs:
+        if key in result:
+            raise ValueError("Duplicate existing latest pointer field")
+        result[key] = value
+    return result
+
+
+def current_pointer(client, snapshot):
+    if snapshot is None:
+        return None
+    response = client.get_object(Bucket=BUCKET, Key=PREFIX + "latest.json",
+                                 IfMatch=object_etag(snapshot))
+    data = bytearray()
+    for part in response["Body"].iter_chunks(chunk_size=8192):
+        data.extend(part)
+        if len(data) > 65536:
+            raise ValueError("Oversized existing latest pointer")
+    row = json.loads(data, object_pairs_hook=unique_pointer_fields)
+    if (not isinstance(row, dict) or set(row) != {"schema", "product", "version", "tag", "commit", "files"}
+            or type(row.get("schema")) is not int or row["schema"] != 1
+            or row.get("product") != "CFVigil"
+            or not isinstance(row.get("version"), str) or not VERSION.fullmatch(row["version"])
+            or row.get("tag") != "v" + row["version"]
+            or not isinstance(row.get("commit"), str) or not COMMIT.fullmatch(row["commit"])
+            or not isinstance(row.get("files"), dict)):
+        raise ValueError("Invalid existing latest pointer")
+    version = row["version"]
+    expected = {
+        "linux": {"deb": f"linux/cfvigil_{version}_amd64.deb",
+                  "appimage": f"linux/CFVigil-{version}-linux-x64.AppImage"},
+        "windows": {"installer": f"windows/CFVigil-Setup-{version}-win-x64.exe"},
+    }
+    files = row["files"]
+    if set(files) != set(expected):
+        raise ValueError("Invalid existing pointer platform set")
+    for platform, entries in expected.items():
+        group = files[platform]
+        if not isinstance(group, dict) or set(group) != set(entries):
+            raise ValueError("Invalid existing pointer package set")
+        for kind, relative in entries.items():
+            item = group[kind]
+            if (not isinstance(item, dict) or set(item) != {"url", "sha256", "size"}
+                    or item["url"] != BASE + relative
+                    or not isinstance(item["sha256"], str)
+                    or not re.fullmatch(r"[a-f0-9]{64}", item["sha256"])
+                    or type(item["size"]) is not int or not 0 < item["size"] <= 350 * 1024 * 1024):
+                raise ValueError("Invalid existing pointer package identity")
+    return row
+
+
+def verify_existing(client, key, file, snapshot):
+    if snapshot is None:
+        raise ValueError("Accepted release object is missing")
+    response = client.get_object(Bucket=BUCKET, Key=PREFIX + key, IfMatch=object_etag(snapshot))
+    size = safe_file(file)
+    hasher = hashlib.sha256()
+    length = 0
+    for part in response["Body"].iter_chunks(chunk_size=1024 * 1024):
+        length += len(part)
+        if length > size:
+            raise ValueError("Accepted release bytes differ")
+        hasher.update(part)
+    if length != size or hasher.hexdigest() != digest(file):
+        raise ValueError("Accepted release bytes differ")
+
+
 def publish(release, apt, version, commit, run_id, output, account, access_key, secret):
     if not re.fullmatch(r"[a-f0-9]{32}", account) or not access_key or not secret:
         raise ValueError("Missing separately scoped CFVigil R2 credentials")
@@ -418,30 +486,50 @@ def publish(release, apt, version, commit, run_id, output, account, access_key, 
     )
     latest_before = object_head(client, "latest.json")
     object_etag(latest_before)
-    verified = {}
-    for key, file in sorted(immutable.items()):
-        upload(client, key, file, True)
-        verified[key] = public_readback(file, key)
-    # Two mutable index representations first; signed InRelease commits
-    # APT afterwards. Without by-hash a concurrent client may see a
-    # transient signed-index mismatch and must retry, never bypass GPG.
-    for key, file in sorted(mutable.items()):
-        if key == "linux/InRelease":
-            continue
-        upload(client, key, file, False)
-        verified[key] = public_readback(file, key)
-    inrelease = "linux/InRelease"
-    upload(client, inrelease, mutable[inrelease], False)
-    verified[inrelease] = public_readback(mutable[inrelease], inrelease)
-
-    # latest.json is the FINAL commit point. No duplicate "latest" binary
-    # aliases: the site reads this pointer and links immutable binaries.
+    prior = current_pointer(client, latest_before)
     manifest = latest_manifest(immutable, version, commit)
+    accepted = False
+    if prior:
+        old_version = tuple(map(int, prior["version"].split(".")))
+        new_version = tuple(map(int, version.split(".")))
+        if old_version > new_version:
+            raise ValueError("Refusing to downgrade the accepted release")
+        if old_version == new_version:
+            if prior != manifest:
+                raise ValueError("Conflicting accepted release identity")
+            accepted = True
     latest_path = output.parent / "cfvigil-latest-publish.json"
     if latest_path.exists():
         raise ValueError("Refusing to overwrite an existing latest manifest")
     latest_path.write_text(json.dumps(manifest, indent=2, sort_keys=True) + "\n")
-    upload(client, "latest.json", latest_path, False, expected_latest=latest_before)
+    snapshots = {key: object_head(client, key) for key in mutable}
+    verified = {}
+    if accepted:
+        # A committed same-version pointer is not permission to repair or
+        # regenerate signed metadata. Reconcile all exact bytes without writes.
+        for key, file in sorted(immutable.items()):
+            verify_existing(client, key, file, object_head(client, key))
+            verified[key] = public_readback(file, key)
+        for key, file in sorted(mutable.items()):
+            verify_existing(client, key, file, snapshots[key])
+            verified[key] = public_readback(file, key)
+        verify_existing(client, "latest.json", latest_path, latest_before)
+    else:
+        for key, file in sorted(immutable.items()):
+            upload(client, key, file, True)
+            verified[key] = public_readback(file, key)
+        # Compare each mutable index against its initial snapshot. InRelease
+        # commits APT after both index representations have been verified.
+        for key, file in sorted(mutable.items()):
+            if key == "linux/InRelease":
+                continue
+            upload(client, key, file, False, expected_latest=snapshots[key])
+            verified[key] = public_readback(file, key)
+        inrelease = "linux/InRelease"
+        upload(client, inrelease, mutable[inrelease], False, expected_latest=snapshots[inrelease])
+        verified[inrelease] = public_readback(mutable[inrelease], inrelease)
+        # latest.json is the FINAL commit point.
+        upload(client, "latest.json", latest_path, False, expected_latest=latest_before)
     latest_verified = public_readback(latest_path, "latest.json")
     receipt = {
         "schema": 1, "product": "CFVigil", "base_url": BASE,
