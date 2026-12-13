@@ -24,7 +24,7 @@ Public verification requests must identify the CFVigil release verifier with a d
 
 Temporary CI artifacts may be deleted only after the complete public readback receipt is verified. GitHub Releases carry explanatory metadata, not duplicated installers. The website must reject malformed or unavailable release pointers rather than invent a download URL.
 
-## Shared release transport migration (planned integration)
+## Shared release transport
 
 Preserve the tag-only protected environment, dedicated APT subkey, conditional
 R2 writes and existing download paths. Both required native package lanes must
@@ -43,7 +43,7 @@ Release metadata readback; use exact run-owned IDs rather than artifact names
 alone. Keep signing keys, credentials and diagnostic files out of transport.
 Verify offline manifest, retry, metadata and cleanup refusal cases before
 accepting the workflow changes; native and live provider acceptance remain
-separate. The standalone manifest and notes validators are preparation for this integration; the current protected workflow remains unchanged until the gate, delivery and cleanup changes are accepted together. Roll back only the scoped source changes, not published assets.
+separate. Signing and publication run in separate protected jobs. Transfer only the four public signed APT metadata files with exact digest and artifact ID; restore the already verified DEB locally without transferring a duplicate. Retry only against the original frozen snapshot; a committed same-version pointer requires exact readback without writes, and conflicting or newer provider state blocks publication. If temporary inputs have expired, do not regenerate accepted release bytes; reconcile the provider and escalate unresolved state before another authorized release. Roll back only the scoped source changes, not published assets.
 
 ## Failed-publication recovery
 
