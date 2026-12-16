@@ -32,3 +32,17 @@ Windows upgrade and ordinary uninstall preserve local settings and credentials. 
 The interface supports keyboard and screen-reader access, right-to-left layouts, localized labels and native window dragging. CFVigil does not deploy, edit Cloudflare configuration, track GitHub Actions or test site availability.
 
 See [QA acceptance](qa/MODE_B_MATRIX.md) and [distribution contract](DISTRIBUTION.md).
+
+## Catalog screenshots
+
+Capture the checksum-verified Linux release in a disposable X11 session with
+private application state, no host credential service, and external networking
+disabled. Populate only fictional Workers and Pages names and representative
+past deployment events using the recorded local history contract. The tray
+catalog must display cached resources as unverified. A separate live-provider
+scenario requires an authorized isolated account and actual provider results.
+
+Capture the resource roster and search, then the native history and its
+incident filter. Check the visible state before saving each frame. Keep the
+capture date, release hash, synthetic fixture and reviewed exports outside Git.
+Failed or superseded exports can be replaced from the previous reviewed bundle.
