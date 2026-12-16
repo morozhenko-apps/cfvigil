@@ -46,3 +46,10 @@ Capture the resource roster and search, then the native history and its
 incident filter. Check the visible state before saving each frame. Keep the
 capture date, release hash, synthetic fixture and reviewed exports outside Git.
 Failed or superseded exports can be replaced from the previous reviewed bundle.
+
+Run `bash scripts/capture_store_assets.sh /path/to/verified/cfvigil /path/to/new-output`
+on Linux with user/network namespaces, D-Bus, Xvfb, Openbox, xcompmgr, X11
+inspection utilities, Tesseract, and Python with D-Bus, PyGObject, Pillow
+and PyAutoGUI. The runner opens the actual tray item and history window.
+Select the primary English set for the catalog. Keep provider-specific upload
+checks and Windows-native captures independent of the Linux replay.
