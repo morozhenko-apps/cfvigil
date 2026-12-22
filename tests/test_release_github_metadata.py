@@ -3,6 +3,7 @@ import json
 from pathlib import Path
 import sys
 import unittest
+from unittest.mock import patch
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1] / "scripts"))
 from github_release_metadata import body, deliver
@@ -45,6 +46,24 @@ class MetadataTests(unittest.TestCase):
         with self.assertRaises(ValueError):
             deliver(self.call, "owner/repo", "1.2.3", self.note)
         self.assertEqual(self.created, 0)
+
+    def test_delayed_readback(self):
+        replies = iter([(0, b"[]"), (0, b"[]"), (1, b""), (0, json.dumps([self.row]).encode())])
+        def delayed(*args):
+            return next(replies) if args[0] == "api" else self.call(*args)
+        with patch("github_release_metadata.time.sleep") as sleep:
+            deliver(delayed, "owner/repo", "1.2.3", self.note)
+        self.assertEqual(self.created, 1)
+        self.assertEqual(sleep.call_count, 2)
+
+    def test_readback_exhaustion(self):
+        def missing(*args):
+            return (0, b"[]") if args[0] == "api" else self.call(*args)
+        with patch("github_release_metadata.time.sleep") as sleep:
+            with self.assertRaisesRegex(ValueError, "readback not confirmed"):
+                deliver(missing, "owner/repo", "1.2.3", self.note)
+        self.assertEqual(self.created, 1)
+        self.assertEqual(sleep.call_count, 4)
 
     def test_inventory_denied_does_not_create(self):
         calls = []
