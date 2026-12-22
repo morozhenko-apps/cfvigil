@@ -37,7 +37,7 @@ jobs:
             build-essential curl file wget pkg-config libssl-dev dpkg-dev \
             libwebkit2gtk-4.1-dev libgtk-3-dev libayatana-appindicator3-dev \
             libgtk-layer-shell-dev libxdo-dev librsvg2-dev libfuse2t64 \
-            libwayland-dev libwayland-bin wayland-protocols python3-pil
+            libwayland-dev libwayland-bin wayland-protocols python3-pil rpm
       - name: Check versions, source contracts and unit tests
         shell: bash
         run: |
@@ -65,11 +65,24 @@ jobs:
           set -euo pipefail
           node scripts/candidate-assets.mjs collect \
             --source target/release/bundle --target "$CANDIDATE_OUT"
+          VERSION="$(node scripts/candidate-version.mjs --check)"
+          python3 scripts/linux_archive.py --deb "$CANDIDATE_OUT/cfvigil_${VERSION}_amd64.deb" --version "$VERSION" --output "$CANDIDATE_OUT"
+          python3 scripts/linux_rpm.py --deb "$CANDIDATE_OUT/cfvigil_${VERSION}_amd64.deb" --archive "$CANDIDATE_OUT/CFVigil-${VERSION}-linux-x64.tar.gz" --version "$VERSION" --output "$CANDIDATE_OUT"
+          python3 scripts/finalize_linux_candidate.py --output "$CANDIDATE_OUT" --version "$VERSION" --commit "$GITHUB_SHA"
           cd "$CANDIDATE_OUT"
           sha256sum --check ./*.sha256
       - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # actions/upload-artifact@v7.0.2
         with:
           name: cfvigil-linux-unreleased-candidate
-          path: ${{ runner.temp }}/cfvigil-candidate/*
+          path: |
+            ${{ runner.temp }}/cfvigil-candidate/cfvigil_*_amd64.deb
+            ${{ runner.temp }}/cfvigil-candidate/cfvigil_*_amd64.deb.sha256
+            ${{ runner.temp }}/cfvigil-candidate/CFVigil-*-linux-x64.AppImage
+            ${{ runner.temp }}/cfvigil-candidate/CFVigil-*-linux-x64.AppImage.sha256
+            ${{ runner.temp }}/cfvigil-candidate/CFVigil-*-linux-x64.tar.gz
+            ${{ runner.temp }}/cfvigil-candidate/CFVigil-*-linux-x64.tar.gz.sha256
+            ${{ runner.temp }}/cfvigil-candidate/cf-vigil-*-1.x86_64.rpm
+            ${{ runner.temp }}/cfvigil-candidate/cf-vigil-*-1.x86_64.rpm.sha256
+            ${{ runner.temp }}/cfvigil-candidate/candidate.json
           if-no-files-found: error
           retention-days: 1
