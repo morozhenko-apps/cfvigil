@@ -18,8 +18,10 @@ def digest(path: Path) -> str:
     with path.open("rb") as stream:
         return hashlib.file_digest(stream, "sha256").hexdigest()
 
+PLUGIN_PATH = "usr/lib/CFVigil/gstreamer-1.0/libgsttauriasset.so"
 PAYLOAD = {
     "usr/bin/cfvigil": 0o755,
+    PLUGIN_PATH: 0o644,
     "usr/share/applications/CFVigil.desktop": 0o644,
     "usr/share/icons/hicolor/256x256/apps/cfvigil.png": 0o644,
 }
@@ -30,6 +32,8 @@ REQUIRED_DEPS = ("libgtk-layer-shell0", "libayatana-appindicator3-1", "libwebkit
 LAUNCHER = b'''#!/bin/sh
 set -eu
 ROOT=$(CDPATH= cd -- "$(dirname -- "$0")" && pwd)
+GST_PLUGIN_PATH_1_0="$ROOT/usr/lib/CFVigil/gstreamer-1.0${GST_PLUGIN_PATH_1_0:+:$GST_PLUGIN_PATH_1_0}"
+export GST_PLUGIN_PATH_1_0
 exec "$ROOT/usr/bin/cfvigil" "$@"
 '''
 
@@ -75,7 +79,7 @@ def read_payload(deb: Path) -> dict[str, bytes]:
                         continue
                     if (name not in PAYLOAD or not member.isfile() or member.mode & 0o7000
                             or member.size <= 0 or member.size > MAX_PAYLOAD_BYTES - total):
-                        raise ValueError("Unsafe or unexpected DEB payload")
+                        raise ValueError("Unsafe or unexpected DEB payload member (path, type, mode or size)")
                     if bool(member.mode & 0o111) != bool(PAYLOAD[name] & 0o111):
                         raise ValueError("Unexpected executable mode")
                     stream = archive.extractfile(member)
@@ -97,9 +101,12 @@ def read_payload(deb: Path) -> dict[str, bytes]:
             raise ValueError("DEB extraction failed")
     if files.keys() != PAYLOAD.keys():
         raise ValueError("Incomplete DEB payload")
-    data = files["usr/bin/cfvigil"]
-    if len(data) < 64 or data[:6] != b"\x7fELF\x02\x01" or data[18:20] != b"\x3e\x00":
-        raise ValueError("Non-amd64 ELF payload")
+    for name in ("usr/bin/cfvigil", PLUGIN_PATH):
+        data = files[name]
+        if len(data) < 64 or data[:6] != b"\x7fELF\x02\x01" or data[18:20] != b"\x3e\x00":
+            raise ValueError("Non-amd64 ELF payload")
+    if files[PLUGIN_PATH][16:18] != b"\x03\x00":
+        raise ValueError("Tauri asset plugin is not an ELF shared object")
     desktop = files["usr/share/applications/CFVigil.desktop"].decode("utf-8").splitlines()
     if [line for line in desktop if line.startswith("Name=")] != ["Name=CFVigil"] or [line for line in desktop if line.startswith("Icon=")] != ["Icon=cfvigil"] or [line for line in desktop if line.startswith("Exec=")] not in (
         ["Exec=cfvigil"], ["Exec=/usr/bin/cfvigil"]

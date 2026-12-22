@@ -15,7 +15,7 @@ from linux_archive import LAUNCHER, PAYLOAD, digest, read_payload, verify_input
 
 LICENSE_PATH = "usr/share/licenses/cf-vigil/LICENSE"
 NOTICE_PATH = "usr/share/licenses/cf-vigil/NOTICE"
-DIRECTORIES: set[str] = set()
+DIRECTORIES = {"usr/lib/CFVigil", "usr/lib/CFVigil/gstreamer-1.0"}
 REQUIRED_RPM_DEPS = {"libgtk-layer-shell.so.0()(64bit)", "libayatana-appindicator3.so.1()(64bit)",
                      "libwebkit2gtk-4.1.so.0()(64bit)", "libgtk-3.so.0()(64bit)"}
 

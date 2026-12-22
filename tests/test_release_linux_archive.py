@@ -16,6 +16,7 @@ PREFIX = f"CFVigil-{VERSION}-linux-x64"
 ELF64_AMD64 = b"\x7fELF\x02\x01" + b"\0" * 12 + b"\x3e\x00" + b"\0" * 44
 PAYLOAD = {
     "usr/bin/cfvigil": (ELF64_AMD64 + b"application", 0o755),
+    subject.PLUGIN_PATH: (ELF64_AMD64[:16] + b"\x03\x00" + ELF64_AMD64[18:] + b"plugin", 0o644),
     "usr/share/applications/CFVigil.desktop": (b"[Desktop Entry]\nName=CFVigil\nExec=cfvigil\nIcon=cfvigil\n", 0o644),
     "usr/share/icons/hicolor/256x256/apps/cfvigil.png": (b"\x89PNG\r\n\x1a\nfixture", 0o644),
 }
@@ -87,15 +88,17 @@ class LinuxArchiveContract(unittest.TestCase):
         bin_dir = root / "usr/bin"
         bin_dir.mkdir(parents=True)
         executable = bin_dir / "cfvigil"
-        executable.write_text('#!/bin/sh\nprintf "%s\\n" "$@"\n')
+        executable.write_text('#!/bin/sh\nprintf "%s\\n" "$GST_PLUGIN_PATH_1_0" "$@"\n')
         executable.chmod(0o755)
         launcher = root / "run-cfvigil"
         launcher.write_bytes(subject.LAUNCHER)
         launcher.chmod(0o755)
         result = subprocess.run([str(launcher), "arg with spaces", "--literal"], cwd=self.root,
-                                env={"PATH": "/usr/bin:/bin"},
+                                env={"PATH": "/usr/bin:/bin", "GST_PLUGIN_PATH_1_0": "/external/plugins"},
                                 check=True, capture_output=True, text=True)
-        self.assertEqual(result.stdout.splitlines(), ["arg with spaces", "--literal"])
+        self.assertEqual(result.stdout.splitlines(), [
+            str(root / "usr/lib/CFVigil/gstreamer-1.0") + ":/external/plugins",
+            "arg with spaces", "--literal"])
 
     def test_bad_checksum_rejected(self):
         self.package()
@@ -121,6 +124,14 @@ class LinuxArchiveContract(unittest.TestCase):
     def test_missing_binary_rejected(self):
         files = {k: v for k, v in PAYLOAD.items() if k != "usr/bin/cfvigil"}
         self.package(files=files)
+        self.refuse()
+
+    def test_missing_tauri_plugin_rejected(self):
+        self.package(files={k: v for k, v in PAYLOAD.items() if k != subject.PLUGIN_PATH})
+        self.refuse()
+
+    def test_non_shared_object_plugin_rejected(self):
+        self.package(files=PAYLOAD | {subject.PLUGIN_PATH: (ELF64_AMD64, 0o644)})
         self.refuse()
 
     def test_unknown_payload_rejected(self):
