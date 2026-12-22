@@ -8,6 +8,24 @@ The release version is consistent across the Rust package, its lockfile and the 
 
 Release files are grouped by **platform only**. Linux's flat APT index and signed metadata live next to its DEB. A small `latest.json` document points download clients to the approved immutable files instead of maintaining second copies with `latest` filenames. The optional addition of another desktop platform follows the same principle.
 
+## Additional Linux format candidates
+
+The existing marker-gated development package job builds DEB and AppImage
+once and derives an x86_64 TAR.GZ and RPM from the same checksum-verified DEB.
+The archive includes the original binary, launcher and icon, Apache LICENSE
+and NOTICE, and a rootless launcher. The RPM uses the canonical `cf-vigil`
+package identity, keeps exact application bytes and automatic versioned ELF
+requirements, and installs the license and notice without package scriptlets.
+Validate the exact payload and metadata and add all four descriptors to the
+unpublished candidate inventory; upload only those files and checksums for
+one day. Unexpected content, missing dependencies or changed bytes fail closed.
+
+This is not a new official delivery target. The current public manifest and
+protected publication pipeline remain unchanged. Actual Fedora/openSUSE
+install, upgrade and removal tests and compatible runtime/GLIBC availability
+are separate acceptance gates. Revert the candidate-only implementation and
+its contract independently; existing DEB/AppImage and APT delivery are retained.
+
 ## Signed Linux repository
 
 APT consumes a flat `./` repository with `Packages`, `Packages.gz`, a signed `InRelease` and a public keyring. The indexes must reference exactly the validated DEB. Their SHA-256 entries, gzip contents, package identity, architecture and binary checksums must be consistent. Missing metadata, mismatched signatures or package identity failures stop publication; signature enforcement is never bypassed.

@@ -187,3 +187,6 @@ Run complete stable source/preflight and produce matched unsigned Windows
 NSIS plus Linux DEB/AppImage candidates. No release publication, main
 promotion, tag, signing or production storage writes.
 No repeated CI polling after explicit marker push. Await owner native review.
+
+Validate DEB, AppImage, TAR.GZ and RPM candidates from one dev build.
+Verify exact payload, metadata and checksums; no publication.
