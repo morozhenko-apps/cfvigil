@@ -1,0 +1,141 @@
+# CFVigil distribution guarantees
+
+This is a technical contract for safe distribution, not a log of individual builds or a guide to private account configuration.
+
+## Artifacts
+
+The release version is consistent across the Rust package, its lockfile and the Tauri bundle. Versioned Linux DEB and AppImage installers and the Windows installer are kept as immutable public artifacts; each has a matching SHA-256 checksum. The same Linux DEB is used for direct download and for the signed APT repository. No duplicate installer is stored in an APT pool.
+
+Release files are grouped by **platform only**. Linux's flat APT index and signed metadata live next to its DEB. A small `latest.json` document points download clients to the approved immutable files instead of maintaining second copies with `latest` filenames. The optional addition of another desktop platform follows the same principle.
+
+## Signed Linux repository
+
+APT consumes a flat `./` repository with `Packages`, `Packages.gz`, a signed `InRelease` and a public keyring. The indexes must reference exactly the validated DEB. Their SHA-256 entries, gzip contents, package identity, architecture and binary checksums must be consistent. Missing metadata, mismatched signatures or package identity failures stop publication; signature enforcement is never bypassed.
+
+The signing workflow imports only an appropriate signing subkey, not a full private primary key. Private key provisioning, account credentials and emergency rotation procedures belong in the owner's private operational records, **not in this public repository**.
+
+## Publication boundaries
+
+The normal release workflow runs only for the exact approved version tag on the reviewed main branch, within a protected approval environment. Candidates do not publish anything.
+
+The publisher validates source provenance and both platform bundles before uploading. After uploading immutable files, it verifies every public response against expected length and SHA-256. It updates mutable APT indexes, commits signed `InRelease`, and updates `latest.json` **last**. A failure at any step must not produce a successful release receipt.
+
+Public verification requests must identify the CFVigil release verifier with a descriptive `User-Agent`. They use ordinary unauthenticated GET requests and stream the complete response; a successful HTTP status alone never replaces length and SHA-256 verification. Client identification must not impersonate a browser or require disabling download security controls.
+
+Temporary CI artifacts may be deleted only after the complete public readback receipt is verified. GitHub Releases carry explanatory metadata, not duplicated installers. The website must reject malformed or unavailable release pointers rather than invent a download URL.
+
+## Shared release transport
+
+Preserve the tag-only protected environment, dedicated APT subkey, conditional
+R2 writes and existing download paths. Both required native package lanes must
+succeed before a read-only gate verifies the exact candidate IDs, package
+bytes, checksums and version-bound English notes. One immutable temporary
+manifest binds the tag, source revision, selected platforms, run ID and file
+digests. Delivery rechecks that manifest before any provider mutation. Temporary
+package and manifest transport expires after one day.
+
+Use `release/notes.json` with the exact version and one English user-facing
+note (1–500 Unicode characters). Keep existing installer/download links and
+unsigned-Windows disclosure as separate mandatory distribution metadata.
+Reconcile an existing text-only GitHub Release without overwriting conflicting
+metadata. Cleanup is the final stage, after R2 public byte readback and GitHub
+Release metadata readback; use exact run-owned IDs rather than artifact names
+alone. Keep signing keys, credentials and diagnostic files out of transport.
+Verify offline manifest, retry, metadata and cleanup refusal cases before
+accepting the workflow changes; native and live provider acceptance remain
+separate. Signing and publication run in separate protected jobs. Transfer only the four public signed APT metadata files with exact digest and artifact ID; restore the already verified DEB locally without transferring a duplicate. Retry only against the original frozen snapshot; a committed same-version pointer requires exact readback without writes, and conflicting or newer provider state blocks publication. If temporary inputs have expired, do not regenerate accepted release bytes; reconcile the provider and escalate unresolved state before another authorized release. Roll back only the scoped source changes, not published assets.
+
+## Failed-publication recovery
+
+Before retrying a failed publication, retain the original platform archives and establish whether the failure affected builds, upload or public verification. Correct and regression-test the failed publisher contract before starting another publication. Complete builds need not be repeated while their original archives remain available and their source provenance is still valid.
+
+A job re-run uses its original source revision, so a later publisher correction does not enter that re-run automatically. Running corrected recovery code must preserve the approved artifact version, source revision, signatures, public readback and cleanup gates. It must not silently move an existing release tag, promote another commit to main or grant a development branch access to the protected signing environment. A recovery route that changes those authorization boundaries requires a separate owner decision before implementation or execution.
+
+The one-off recovery workflow is retired after accepted publication and is
+retained in Git history. Its temporary signing-environment exception must also
+be absent. Do not carry that development-branch authority into normal mainline
+publication. A future recovery must receive its own reviewed plan and keep
+original archive identities, signatures, exact-byte readback, final pointer and
+receipt-gated cleanup. No historical failure permits weakening these controls.
+
+## Limits of verification
+
+Passing source tests does not prove that a native installer is usable. A successful package build does not by itself establish operating-system integration, Windows code signing, a working APT upgrade or public download availability. These have their own acceptance checks.
+
+This document intentionally excludes bucket names, account identifiers, credential inventories, local secret paths and per-run deployment reports. The actual workflow and publisher source are the executable implementation of this contract.
+
+## Atomic publication safety
+
+The publisher uses per-object conditional PutObject.
+Absent objects require If-None-Match; mutable replacements require the exact
+previous ETag. Snapshot latest.json before changing APT metadata and compare
+that original snapshot at final promotion. Any conflict stops without a receipt
+or deletion authority; it is never retried as an unconditional overwrite.
+Keep immutable same-byte reuse, bounded streamed readback, signatures, mainline
+admission and published release identity. Offline storage-contract tests must
+exercise intervening creators/replacements, malformed/missing ETags, denied
+reads, stale latest snapshots, corrupt bytes and stopped final receipts.
+Source verification does not prove a new production publication; its live
+readback and owner release approval remain separate gates.
+
+Local readiness validates both permanent dev and main source identities and
+requires their reviewed tips to match before tagging. It also inspects existing
+release-environment controls. Equality cannot establish CI or owner approval;
+required exact-source verification and tag authorization remain independent.
+
+## CI toolchain maintenance
+
+Scope: refresh maintained GitHub Actions implementations while preserving existing
+permissions, triggers, runner routing, cache intent and release/publication gates.
+JavaScript action internals use supported Node24; this is distinct from project Node.
+Project development/build/test tooling targets exact Node26.13.0 LTS. Update
+active pins and exact-version source guards together; compatible broader engine
+floors and immutable historical receipts remain unchanged. Keep Linux libatomic
+prerequisites where Node26 runs in a minimal container.
+
+Maintained action targets:
+
+- `Swatinem/rust-cache`: `v2.9.3` (`d1527c8f67ef9af357290475d4af4b0fab8f12e0`).
+- `actions/checkout`: `v7.0.1` (`3d3c42e5aac5ba805825da76410c181273ba90b1`).
+- `actions/download-artifact`: `v8.0.2` (`9000827ccba6bdab643e8b6fd33ac0654aef8333`).
+- `actions/upload-artifact`: `v7.0.2` (`cf430e030ddbb5b0abf93d22962f4752f3646cd9`).
+
+Milestones:
+
+- [x] Read current source, agent/CI owners, permanent refs and concurrent work.
+- [x] Record scope, compatibility decisions, validation and rollback before code.
+- [x] Apply scoped action/toolchain and directly related source-contract changes.
+- [x] Execute applicable stable checks once at the final gate; report separate
+  known-flaky/stability outcomes and unexecuted native/provider gates.
+- [x] Record the final local source/verification boundary and remaining blockers.
+- [ ] Complete exact-source remote CI and the separately authorized release process.
+
+Planned validation:
+
+- Parse all affected workflow YAML and verify maintained action SHA/runtime identities.
+- Review diffs and preserve permissions, events, routing, signing/publication admission,
+  artifact names/paths and existing non-Node SDK versions.
+- `Existing source-contract suites: tests/test_ci_policy.py`.
+- `node --test tests/*.test.mjs`.
+- `python3 -m unittest discover -s tests -v (offline source/distribution contracts)`.
+
+Risk and rollback: action majors may change auth/cache/artifact or build-wrapper
+behavior; Node-major transitions require the existing tooling checks. Revert the
+scoped executable commit and its documentation update separately if needed. This
+maintenance does not authorize protected-branch promotion, tags, store upload,
+runner changes or cloud deployment. Native/device/provider acceptance remains
+independent of local checks. No architecture or application contract changes.
+
+### Local execution outcome
+
+Applicable local source/tooling gates completed successfully.
+Remote CI, protected release-branch promotion, native/provider/store acceptance and production deployment are not established by this local execution.
+
+Node26.13.0 with bundled npm11.20.0 was used. Non-Node SDK versions were preserved. Application dependency versions were preserved; any required test-tool compatibility correction is documented separately.
+
+Executed commands (paths are relative to this repository; glob notation abbreviates the recorded expanded file list):
+
+- `python3 -m unittest discover -s tests -v` — exit `0` (STABLE_SOURCE).
+- `node --test 'tests/*.test.mjs'` — exit `0` (STABLE_NODE).
+
+Publication boundary: dev maintenance may be shared with these exact outcomes. Failed gates block completion/release. Main/master, accepted tags, deployment configuration and store identities remain outside this maintenance publication. Rollback uses ordinary reverts of the separate executable commits and this documentation receipt.
