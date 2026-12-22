@@ -15,3 +15,8 @@ use of the original author's name or logo to endorse derivative products.
 Wayland relative-pointer-v1 drag bridge derived from the user's own
 RepoTicker project (morozhenko-apps/repoticker), adapted for CFVigil.
 RepoTicker source is licensed under Apache License 2.0.
+
+The Tauri-bundled GStreamer asset protocol plugin is licensed under MIT OR
+Apache-2.0; this distribution uses the Apache-2.0 option.
+Copyright 2026 The Tauri Programme in the Commons Conservancy.
+Source: https://github.com/tauri-apps/tauri-gstreamer-plugin
