@@ -6,6 +6,7 @@ from pathlib import Path
 import re
 import subprocess
 import tempfile
+import time
 
 from release_transport import notes_for
 from r2_release import VERSION, BASE
@@ -32,13 +33,17 @@ def gh(*args):
     return result.returncode, result.stdout
 
 
+class InventoryUnavailable(ValueError):
+    pass
+
+
 def read(call, repo, tag, title, expected_body):
     matches = []
     for page in range(1, 101):
         code, raw = call("api", "--method", "GET",
                          f"repos/{repo}/releases?per_page=100&page={page}")
         if code:
-            raise ValueError("Release inventory unavailable")
+            raise InventoryUnavailable("Release inventory unavailable")
         rows = json.loads(raw)
         if not isinstance(rows, list) or len(rows) > 100 or any(not isinstance(row, dict) for row in rows):
             raise ValueError("Malformed release inventory")
@@ -71,11 +76,20 @@ def deliver(call, repo, version, note):
     with tempfile.TemporaryDirectory(prefix="cfvigil-notes-") as temp:
         path = Path(temp) / "notes.txt"
         path.write_text(expected, encoding="utf-8")
-        call("release", "create", tag, "--repo", repo, "--verify-tag",
-             "--title", title, "--notes-file", str(path))
-    # Reconcile even if GitHub reported a nonzero create exit status.
-    if not read(call, repo, tag, title, expected):
-        raise ValueError("Text-only release creation not confirmed")
+        try:
+            call("release", "create", tag, "--repo", repo, "--verify-tag",
+                           "--title", title, "--notes-file", str(path))
+        except subprocess.TimeoutExpired:
+            pass
+    for attempt in range(5):
+        try:
+            if read(call, repo, tag, title, expected):
+                return
+        except (InventoryUnavailable, subprocess.TimeoutExpired):
+            pass
+        if attempt < 4:
+            time.sleep(3)
+    raise ValueError("Release creation readback not confirmed")
 
 
 def main():
@@ -86,8 +100,13 @@ def main():
     args = parser.parse_args()
     try:
         deliver(gh, args.repository, args.version, notes_for(args.notes, args.version)["en"])
-    except (OSError, ValueError, TypeError, subprocess.SubprocessError):
-        parser.exit(2, "CFVigil GitHub Release metadata not verified.\n")
+    except (OSError, ValueError, TypeError, subprocess.SubprocessError) as error:
+        safe = {"Release inventory unavailable", "Malformed release inventory",
+                "Incomplete release inventory", "Ambiguous release metadata",
+                "Conflicting existing release metadata", "Release creation readback not confirmed",
+                "Oversized GitHub response", "Invalid release identity"}
+        detail = str(error) if str(error) in safe else "Invalid input or command execution failure"
+        parser.exit(2, f"CFVigil GitHub Release metadata not verified: {detail}.\n")
     print("CFVigil text-only release metadata verified.")
 
 
