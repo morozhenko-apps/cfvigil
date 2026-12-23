@@ -6,12 +6,13 @@ import argparse
 import os
 from pathlib import Path
 import shutil
-import stat
 import subprocess
 import tarfile
 import tempfile
 
-from linux_archive import LAUNCHER, PAYLOAD, digest, read_payload, verify_input
+from linux_package_conformance import verify_archive_members, verify_cpio_members
+
+from linux_archive import LAUNCHER, PAYLOAD, archive_readme, digest, read_payload, verify_input
 
 LICENSE_PATH = "usr/share/licenses/cf-vigil/LICENSE"
 NOTICE_PATH = "usr/share/licenses/cf-vigil/NOTICE"
@@ -20,7 +21,7 @@ REQUIRED_RPM_DEPS = {"libgtk-layer-shell.so.0()(64bit)", "libayatana-appindicato
                      "libwebkit2gtk-4.1.so.0()(64bit)", "libgtk-3.so.0()(64bit)"}
 
 
-def verify_archive(archive: Path, version: str, expected_files: dict[str, bytes], license_bytes: bytes, notice_bytes: bytes) -> str:
+def verify_archive(archive: Path, version: str, expected_files: dict[str, bytes], license_bytes: bytes, notice_bytes: bytes, readme_bytes: bytes) -> str:
     side = archive.with_name(archive.name + ".sha256")
     root = f"CFVigil-{version}-linux-x64"
     if (archive.name != root + ".tar.gz" or archive.is_symlink() or not archive.is_file()
@@ -31,85 +32,14 @@ def verify_archive(archive: Path, version: str, expected_files: dict[str, bytes]
     if side.read_text(encoding="ascii") != f"{sha}  {archive.name}\n":
         raise ValueError("Archive checksum mismatch")
     entries = {name: (data, PAYLOAD[name]) for name, data in expected_files.items()}
-    entries.update({"LICENSE": (license_bytes, 0o644), "NOTICE": (notice_bytes, 0o644), "run-cfvigil": (LAUNCHER, 0o755)})
-    seen = set()
-    with tarfile.open(archive, "r|gz") as tar:
-        for member in tar:
-            prefix = root + "/"
-            if not member.name.startswith(prefix):
-                raise ValueError("Wrong archive root")
-            name = member.name[len(prefix):]
-            if name in seen or name not in entries.keys() | {"README.txt"} or not member.isfile():
-                raise ValueError("Unexpected archive member")
-            seen.add(name)
-            if name == "README.txt":
-                if member.mode != 0o644 or not 0 < member.size <= 4096:
-                    raise ValueError("Invalid archive readme")
-                continue
-            data, mode = entries[name]
-            if member.size != len(data) or member.mode != mode:
-                raise ValueError("Archive metadata differs from verified input")
-            stream = tar.extractfile(member)
-            if stream is None or stream.read(member.size + 1) != data:
-                raise ValueError("Archive payload differs from verified input")
-    if seen != entries.keys() | {"README.txt"}:
-        raise ValueError("Incomplete archive")
+    entries.update({"LICENSE": (license_bytes, 0o644), "NOTICE": (notice_bytes, 0o644),
+                    "README.txt": (readme_bytes, 0o644), "run-cfvigil": (LAUNCHER, 0o755)})
+    verify_archive_members(archive, root, entries)
     return sha
 
 
-def exact(stream, size: int) -> bytes:
-    data = stream.read(size)
-    if len(data) != size:
-        raise ValueError("Truncated RPM payload")
-    return data
-
-
 def verify_cpio(stream, expected: dict[str, tuple[bytes, int]]) -> None:
-    """Validate the newc stream without extracting any path or executing scriptlets."""
-    seen = set()
-    consumed = 0
-    for _ in range(32):
-        header = exact(stream, 110)
-        if header[:6] != b"070701":
-            raise ValueError("Unexpected RPM payload encoding")
-        fields = [int(header[i:i + 8], 16) for i in range(6, 110, 8)]
-        mode, size, namesize = fields[1], fields[6], fields[11]
-        if not 1 <= namesize <= 512:
-            raise ValueError("Invalid RPM payload path length")
-        raw = exact(stream, namesize)
-        if raw[-1:] != b"\0" or b"\0" in raw[:-1]:
-            raise ValueError("Invalid RPM payload path")
-        name = raw[:-1].decode("utf-8").removeprefix("./")
-        header_pad = -(110 + namesize) % 4
-        if exact(stream, header_pad).strip(b"\0"):
-            raise ValueError("Invalid RPM header padding")
-        consumed += 110 + namesize + header_pad
-        if name == "TRAILER!!!":
-            if size or seen != expected.keys() | DIRECTORIES:
-                raise ValueError("Incomplete RPM payload")
-            # rpm2cpio can emit standard zero-filled 512-byte or 10 KiB
-            # record padding. Permit only the exact alignment, or no padding.
-            tail = stream.read(10240)
-            if len(tail) not in {0, -consumed % 512, -consumed % 10240} or tail.strip(b"\0") or stream.read(1):
-                raise ValueError("Unexpected trailing RPM payload")
-            return
-        if name in seen:
-            raise ValueError("Duplicate RPM member")
-        seen.add(name)
-        if name in DIRECTORIES:
-            if not stat.S_ISDIR(mode) or size or stat.S_IMODE(mode) != 0o755:
-                raise ValueError("Invalid RPM directory")
-        else:
-            item = expected.get(name)
-            if item is None or not stat.S_ISREG(mode) or stat.S_IMODE(mode) != item[1] or size != len(item[0]):
-                raise ValueError("Invalid RPM file metadata")
-            if exact(stream, size) != item[0]:
-                raise ValueError("RPM payload differs from verified input")
-        data_pad = -size % 4
-        if exact(stream, data_pad).strip(b"\0"):
-            raise ValueError("Invalid RPM data padding")
-        consumed += size + data_pad
-    raise ValueError("Too many RPM members")
+    verify_cpio_members(stream, expected, DIRECTORIES)
 
 
 def verify_rpm(rpm: Path, version: str, files: dict[str, bytes], license_bytes: bytes, notice_bytes: bytes, db: Path, env: dict[str, str]) -> None:
@@ -139,13 +69,13 @@ def verify_rpm(rpm: Path, version: str, files: dict[str, bytes], license_bytes: 
 
 
 def build(deb: Path, archive: Path, version: str, output: Path, project: Path) -> Path:
-    _, deb_sha = verify_input(deb, version)
+    deps, deb_sha = verify_input(deb, version)
     files = read_payload(deb)
     if digest(deb) != deb_sha:
         raise ValueError("DEB changed while reading payload")
     license_bytes = (project / "LICENSE").read_bytes()
     notice_bytes = (project / "NOTICE").read_bytes()
-    archive_sha = verify_archive(archive, version, files, license_bytes, notice_bytes)
+    archive_sha = verify_archive(archive, version, files, license_bytes, notice_bytes, archive_readme(version, deps))
     if not output.is_dir() or output.is_symlink():
         raise ValueError("Output must be an existing real directory")
     dest = output / f"cf-vigil-{version}-1.x86_64.rpm"
