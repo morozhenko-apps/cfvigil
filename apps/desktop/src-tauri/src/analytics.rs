@@ -11,6 +11,10 @@ use crate::api_budget::ApiBudget;
 
 const GRAPHQL: &str = "https://api.cloudflare.com/client/v4/graphql";
 const MAX_BATCH: usize = 8;
+
+pub fn reserved_poll_calls(worker_count: usize) -> usize {
+    worker_count.div_ceil(MAX_BATCH)
+}
 const MAX_WORKERS: usize = 256;
 
 #[derive(Clone, Copy, Debug, Default, PartialEq)]

@@ -25,7 +25,7 @@ mod linux_tray;
 #[cfg(target_os = "windows")]
 mod windows_card;
 
-use cloudflare::{Cloudflare, Resource};
+use cloudflare::{Cloudflare, DetailCursor, Resource};
 use language::LanguagePreference;
 use api_budget::ApiBudget;
 use incident_store::{IncidentJournal, NotificationWindow};
@@ -34,7 +34,7 @@ use resource_cache::ResourceCatalogCache;
 use serde::{Deserialize, Serialize};
 use std::{
     fs,
-    collections::HashSet,
+    collections::{HashMap, HashSet},
     path::PathBuf,
     time::Duration,
     sync::{
@@ -752,7 +752,50 @@ fn preserved_waf(previous: &[Resource], verified: &HashSet<String>) -> Vec<Resou
         }).collect()
 }
 
-async fn refresh_once(app: AppHandle, budget: &ApiBudget) -> bool {
+#[derive(Default)]
+struct PollProgress {
+    revision: Option<u64>,
+    cursor: DetailCursor,
+    prior_deferred: HashSet<String>,
+    // Last observed deployment before a planned deferral. Kept only in memory
+    // and only for catalog rows, so grey slices do not fabricate new events.
+    deferred_prior: HashMap<String, Resource>,
+}
+
+impl PollProgress {
+    fn begin_revision(&mut self, revision: u64) {
+        if self.revision != Some(revision) {
+            *self = Self { revision: Some(revision), ..Self::default() };
+        }
+    }
+
+    fn transition_baseline(&mut self, previous: Option<&Resource>, current: &Resource,
+        deferred: bool,
+    ) -> Option<Resource> {
+        fn verified_deployment(row: &Resource) -> bool {
+            (row.kind == "worker" || row.kind == "pages")
+                && row.status != "unknown" && row.attempt_id != "runtime-error-spike"
+        }
+        if deferred {
+            if let Some(old) = previous.filter(|row| verified_deployment(row)) {
+                self.deferred_prior.insert(current.key.clone(), old.clone());
+            }
+        }
+        let baseline = if previous.is_some_and(|row| row.status == "unknown"
+            && row.attempt_id != "runtime-error-spike")
+        {
+            self.deferred_prior.get(&current.key).or(previous).cloned()
+        } else {
+            previous.cloned()
+        };
+        if !deferred && verified_deployment(current) {
+            self.deferred_prior.remove(&current.key);
+        }
+        baseline
+    }
+}
+
+async fn refresh_once(app: AppHandle, budget: &ApiBudget, progress: &mut PollProgress) -> bool {
     let state = app.state::<AppState>();
     // Hold the credential lock ONLY to take a consistent account/token
     // snapshot. Cloudflare discovery + metrics may take many seconds and must
@@ -774,8 +817,9 @@ async fn refresh_once(app: AppHandle, budget: &ApiBudget) -> bool {
         };
         (config, token, state.config_revision.load(Ordering::Acquire))
     };
+    progress.begin_revision(revision);
     let result = match Cloudflare::new() {
-        Ok(api) => api.discover(&config.account_id, &token, budget).await,
+        Ok(api) => api.discover_rotating(&config.account_id, &token, budget, &mut progress.cursor).await,
         Err(message) => Err(message),
     };
     let discovery = match result {
@@ -795,6 +839,7 @@ async fn refresh_once(app: AppHandle, budget: &ApiBudget) -> bool {
     // and API-budget exhaustion; partial provider failures remain visible.
     let catalog_available = discovery.workers_complete || discovery.pages_complete;
     let warnings = discovery.warnings;
+    let deferred = discovery.deferred;
     let previous = state.resources.lock().unwrap().clone();
     let worker_names: HashSet<String> = discovery.resources.iter()
         .filter(|resource| resource.kind == "worker")
@@ -888,13 +933,17 @@ async fn refresh_once(app: AppHandle, budget: &ApiBudget) -> bool {
     }
     let mut events = Vec::new();
     for current in &resources {
-        let old = previous.iter().find(|entry| entry.key == current.key);
+        let previous_row = previous.iter().find(|entry| entry.key == current.key);
+        let old = progress.transition_baseline(previous_row, current, deferred.contains(&current.key));
         // Only zone-level WAF incidents alert on first observation. Pre-existing
         // Workers/Pages deployment attempts do not spam at initial launch.
-        let message = match old {
-            // A stale startup roster exists for fast display, not for
-            // manufacturing notifications about old provider attempts.
-            Some(old) if old.detail == msg::DATA_STALE && old.attempt_id.is_empty() => None,
+        let message = match old.as_ref() {
+            // A stale startup roster (or first scheduled deployment detail)
+            // must not fabricate a new deployment event. Runtime evidence
+            // is independent: a new spike after a deferred poll still alerts.
+            Some(old) if old.detail == msg::DATA_STALE && old.attempt_id.is_empty()
+                && !(progress.prior_deferred.contains(&current.key)
+                    && current.attempt_id == "runtime-error-spike") => None,
             Some(old) => incident_policy::describe_transition(
                 old, current, current.kind == "worker" && verified_runtime_clear.contains(&current.name),
             ),
@@ -925,6 +974,9 @@ async fn refresh_once(app: AppHandle, budget: &ApiBudget) -> bool {
             let _ = app.emit("cfvigil-incident", &notice);
         }
     }
+    progress.prior_deferred = deferred;
+    let live_keys: HashSet<&str> = resources.iter().map(|row| row.key.as_str()).collect();
+    progress.deferred_prior.retain(|key, _| live_keys.contains(key.as_str()));
     for old in previous.iter().filter(|r| r.kind == "zone" && r.attempt_id == "waf-block-spike") {
         if verified_zones.contains(&old.key) && !resources.iter().any(|r| r.key == old.key) {
                 state.last_notified.lock().unwrap().remove(&format!("{}:waf-spike", old.key));
@@ -955,19 +1007,20 @@ async fn refresh_once(app: AppHandle, budget: &ApiBudget) -> bool {
             eprintln!("CFVigil: could not persist the incident journal");
         }
     }
-    catalog_available && !budget.exhausted()
+    catalog_available && !budget.blocked()
 }
 
 fn run_polling(app: AppHandle) {
     tauri::async_runtime::spawn(async move {
         let mut changes = app.state::<AppState>().poll_refresh.subscribe();
         let mut failures = 0u32;
+        let mut progress = PollProgress::default();
         loop {
             // An update while fetching remains unconsumed and triggers
             // an immediate next cycle after the previous request finishes.
             let _ = *changes.borrow_and_update();
             let budget = ApiBudget::new();
-            if refresh_once(app.clone(), &budget).await {
+            if refresh_once(app.clone(), &budget, &mut progress).await {
                 failures = 0;
             } else {
                 failures = failures.saturating_add(1);
@@ -1569,6 +1622,41 @@ mod mode_b_partial_state_tests {
     use super::*;
     use std::sync::{Arc, Barrier};
     use std::thread;
+
+    #[test]
+    fn planned_deferral_does_not_repeat_existing_deployment_events() {
+        let mut progress = PollProgress::default();
+        progress.begin_revision(1);
+        let healthy = resource("worker", "synthetic", "healthy", "attempt-a");
+        let mut deferred = resource("worker", "synthetic", "unknown", "");
+        deferred.detail = msg::DATA_STALE.into();
+        let old = progress.transition_baseline(Some(&healthy), &deferred, true).unwrap();
+        assert_eq!(incident_policy::describe_transition(&old, &deferred, false), None);
+        let old = progress.transition_baseline(Some(&deferred), &healthy, false).unwrap();
+        assert_eq!(incident_policy::describe_transition(&old, &healthy, false), None);
+
+        let deploying = resource("worker", "synthetic", "deploying", "attempt-b");
+        progress.transition_baseline(Some(&deploying), &deferred, true);
+        let failed = resource("worker", "synthetic", "failed", "attempt-b");
+        let old = progress.transition_baseline(Some(&deferred), &failed, false).unwrap();
+        assert_eq!(incident_policy::describe_transition(&old, &failed, false), Some(msg::EVENT_BUILD_FAILURE));
+
+        progress.transition_baseline(Some(&failed), &deferred, true);
+        progress.begin_revision(2);
+        let old = progress.transition_baseline(Some(&deferred), &healthy, false).unwrap();
+        assert_eq!(old.status, "unknown");
+    }
+
+    #[test]
+    fn deferred_deployment_prior_never_overrides_runtime_recovery_evidence() {
+        let mut progress = PollProgress::default();
+        let healthy = resource("worker", "synthetic", "healthy", "attempt-a");
+        let deferred = resource("worker", "synthetic", "unknown", "");
+        progress.transition_baseline(Some(&healthy), &deferred, true);
+        let spike = resource("worker", "synthetic", "unknown", "runtime-error-spike");
+        let old = progress.transition_baseline(Some(&spike), &deferred, true).unwrap();
+        assert_eq!(incident_policy::describe_transition(&old, &deferred, true), Some(msg::EVENT_RUNTIME_RECOVERY));
+    }
 
     fn resource(kind: &str, name: &str, state: &str, attempt: &str) -> Resource {
         Resource {

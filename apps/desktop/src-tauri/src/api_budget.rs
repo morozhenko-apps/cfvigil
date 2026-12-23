@@ -44,6 +44,19 @@ impl ApiBudget {
         self.retry_seconds.load(Ordering::Acquire)
     }
 
+    pub fn remaining(&self) -> usize {
+        if self.exhausted() {
+            return 0;
+        }
+        MAX_CALLS_PER_POLL.saturating_sub(self.calls.load(Ordering::Acquire))
+    }
+
+    /// Exact use of the planned quota is not a denied request.
+    pub fn blocked(&self) -> bool {
+        self.limited.load(Ordering::Acquire)
+            || self.calls.load(Ordering::Acquire) > MAX_CALLS_PER_POLL
+    }
+
     pub fn exhausted(&self) -> bool {
         self.limited.load(Ordering::Acquire)
             || self.calls.load(Ordering::Acquire) >= MAX_CALLS_PER_POLL
@@ -67,6 +80,18 @@ fn parse_retry_after(value: &str) -> Option<u64> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn exact_planned_quota_is_not_a_denied_request() {
+        let budget = ApiBudget::new();
+        assert_eq!(budget.remaining(), MAX_CALLS_PER_POLL);
+        for _ in 0..MAX_CALLS_PER_POLL { assert!(budget.check().is_ok()); }
+        assert_eq!(budget.remaining(), 0);
+        assert!(budget.exhausted());
+        assert!(!budget.blocked());
+        assert!(budget.check().is_err());
+        assert!(budget.blocked());
+    }
 
     #[test]
     fn mode_b_rate_limit_values_are_bounded_and_fail_closed() {
