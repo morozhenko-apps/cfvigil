@@ -1047,20 +1047,43 @@ async fn refresh_once(app: AppHandle, budget: &ApiBudget, progress: &mut PollPro
     catalog_available && !budget.blocked()
 }
 
+#[derive(Debug, PartialEq, Eq)]
+enum PollAttempt {
+    Completed(bool),
+    Superseded,
+    Closed,
+}
+
+async fn await_poll_attempt<F: std::future::Future<Output = bool>>(
+    changes: &mut tokio::sync::watch::Receiver<u64>,
+    refresh: F,
+) -> PollAttempt {
+    // Drop the owned refresh future in place before another poll starts.
+    // Prefer a waiting revision change over a simultaneously ready scan.
+    tokio::select! {
+        biased;
+        update = changes.changed() => {
+            if update.is_ok() { PollAttempt::Superseded } else { PollAttempt::Closed }
+        }
+        result = refresh => PollAttempt::Completed(result),
+    }
+}
+
 fn run_polling(app: AppHandle) {
     tauri::async_runtime::spawn(async move {
         let mut changes = app.state::<AppState>().poll_refresh.subscribe();
         let mut failures = 0u32;
         let mut progress = PollProgress::default();
         loop {
-            // An update while fetching remains unconsumed and triggers
-            // an immediate next cycle after the previous request finishes.
+            // A settings update wakes the same poller and cancels its
+            // outstanding obsolete network future before the next cycle.
             let _ = *changes.borrow_and_update();
             let budget = ApiBudget::new();
-            if refresh_once(app.clone(), &budget, &mut progress).await {
-                failures = 0;
-            } else {
-                failures = failures.saturating_add(1);
+            match await_poll_attempt(&mut changes, refresh_once(app.clone(), &budget, &mut progress)).await {
+                PollAttempt::Completed(true) => failures = 0,
+                PollAttempt::Completed(false) => failures = failures.saturating_add(1),
+                PollAttempt::Superseded => { failures = 0; continue; }
+                PollAttempt::Closed => break,
             }
             let interval = app.state::<AppState>().config.lock().unwrap().refresh_seconds;
             let delay = poll_delay(interval, failures)
@@ -1659,6 +1682,85 @@ mod mode_b_partial_state_tests {
     use super::*;
     use std::sync::{Arc, Barrier};
     use std::thread;
+
+
+    #[test]
+    fn settings_change_drops_inflight_scan_before_new_attempt() {
+        tauri::async_runtime::block_on(async {
+            let (sender, mut changes) = tokio::sync::watch::channel(0u64);
+            let dropped = std::sync::atomic::AtomicBool::new(false);
+            struct DropProof<'a>(&'a std::sync::atomic::AtomicBool);
+            impl Drop for DropProof<'_> {
+                fn drop(&mut self) { self.0.store(true, Ordering::Release); }
+            }
+            let (started, waiting) = tokio::sync::oneshot::channel();
+            let old = async {
+                let _guard = DropProof(&dropped);
+                started.send(()).unwrap();
+                std::future::pending::<bool>().await
+            };
+            let change = async {
+                waiting.await.unwrap();
+                sender.send_modify(|current| *current += 1);
+            };
+            let (outcome, ()) = tokio::time::timeout(Duration::from_secs(2), async {
+                tokio::join!(await_poll_attempt(&mut changes, old), change)
+            }).await.expect("obsolete scan must not wait for provider completion");
+            assert_eq!(outcome, PollAttempt::Superseded);
+            assert!(dropped.load(Ordering::Acquire));
+            let next = await_poll_attempt(&mut changes, async { true }).await;
+            assert_eq!(next, PollAttempt::Completed(true));
+            drop(sender);
+            assert_eq!(await_poll_attempt(&mut changes, std::future::pending()).await, PollAttempt::Closed);
+        });
+    }
+
+
+    #[test]
+    fn obsolete_http_request_is_cancelled_before_following_request() {
+        use std::io::Read;
+        use std::net::TcpListener;
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let address = listener.local_addr().unwrap();
+        let (accepted, ready) = tokio::sync::oneshot::channel();
+        let server = thread::spawn(move || {
+            let (mut socket, _) = listener.accept().unwrap();
+            socket.set_read_timeout(Some(Duration::from_secs(5))).unwrap();
+            let mut headers = Vec::new();
+            let mut byte = [0u8; 1];
+            while !headers.ends_with(b"\r\n\r\n") {
+                assert!(headers.len() < 8192);
+                socket.read_exact(&mut byte).unwrap();
+                headers.push(byte[0]);
+            }
+            accepted.send(()).unwrap();
+            // The test provider never sends response headers. Cancelling its
+            // only request should close the incomplete HTTP/1 connection.
+            socket.read(&mut byte).unwrap() == 0
+        });
+        tauri::async_runtime::block_on(async {
+            let (sender, mut changes) = tokio::sync::watch::channel(0u64);
+            let subsequent = std::sync::atomic::AtomicBool::new(false);
+            let old = async {
+                let client = reqwest::Client::builder().no_proxy()
+                    .timeout(Duration::from_secs(8)).build().unwrap();
+                let _ = client.get(format!("http://{address}/synthetic")).send().await;
+                subsequent.store(true, Ordering::Release);
+                true
+            };
+            let change = async {
+                ready.await.unwrap();
+                sender.send_modify(|current| *current += 1);
+            };
+            let (outcome, ()) = tokio::time::timeout(Duration::from_secs(3), async {
+                tokio::join!(await_poll_attempt(&mut changes, old), change)
+            }).await.expect("obsolete HTTP request must stop promptly");
+            assert_eq!(outcome, PollAttempt::Superseded);
+            assert!(!subsequent.load(Ordering::Acquire));
+            assert_eq!(await_poll_attempt(&mut changes, async { true }).await, PollAttempt::Completed(true));
+        });
+        assert!(server.join().unwrap());
+    }
 
     #[test]
     fn new_build_failure_and_verified_runtime_recovery_both_survive() {
