@@ -19,7 +19,7 @@ The [latest Workers Builds endpoint](https://developers.cloudflare.com/api/build
 
 Pages statuses use **production** deployments, never Preview. Workers exclude explicitly identified pull-request Preview builds; uncertain provider evidence remains unverified. A newer running attempt supersedes an older failure, while a newer failure supersedes an older success. Deployment status is not a website uptime check.
 
-Worker error spikes and zone-level WAF blocking spikes are independent observations. Missing analytics cannot prove recovery; a WAF event cannot be attributed to an individual Worker without supporting evidence.
+Worker error spikes and zone-level WAF blocking spikes are independent observations. Only a verified non-spiking analytics result clears a Worker runtime incident, even if deployment status is unknown. Missing analytics cannot prove recovery; a WAF event cannot be attributed to an individual Worker without supporting evidence.
 
 ## Monitoring and local state
 
