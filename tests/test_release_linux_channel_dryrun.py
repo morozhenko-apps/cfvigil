@@ -1,0 +1,94 @@
+"""Product integration of the common local-only Linux channel recipe gate."""
+import hashlib
+from io import BytesIO
+from pathlib import Path
+import sys
+import tarfile
+import tempfile
+import unittest
+
+ROOT = Path(__file__).resolve().parents[1]
+sys.path.insert(0, str(ROOT / "scripts"))
+from aur_channel_recipe import prepare_candidate as prepare_aur
+from rpm_channel_recipe import prepare_candidate as prepare_rpm
+from verify_linux_channel_recipes import stage_aur, validate_aur_stage
+
+PRODUCT = "CFVigil"
+BINARY = "cfvigil"
+APPDIR = "CFVigil"
+DESKTOP = "CFVigil.desktop"
+PACKAGE = "cf-vigil"
+WORKFLOW = "package-candidate.yml"
+
+
+class LinuxChannelDryrunContract(unittest.TestCase):
+    def archive(self, root):
+        version = "1.2.3"
+        prefix = f"{PRODUCT}-{version}-linux-x64"
+        binary = bytearray(64)
+        binary[:6] = b"\x7fELF\x02\x01"
+        binary[18:20] = b"\x3e\x00"
+        files = {
+            f"usr/bin/{BINARY}": (bytes(binary), 0o755),
+            f"usr/lib/{APPDIR}/gstreamer-1.0/libgsttauriasset.so": (bytes(binary), 0o644),
+            f"usr/share/applications/{DESKTOP}": (b"desktop", 0o644),
+            f"usr/share/icons/hicolor/256x256/apps/{BINARY}.png": (b"\x89PNG\r\n\x1a\n", 0o644),
+            f"run-{BINARY}": (b"launcher", 0o755),
+            "README.txt": (b"readme", 0o644), "LICENSE": (b"license", 0o644), "NOTICE": (b"notice", 0o644),
+        }
+        archive = root / (prefix + ".tar.gz")
+        with tarfile.open(archive, "w:gz") as out:
+            for name, (data, mode) in files.items():
+                member = tarfile.TarInfo(f"{prefix}/{name}")
+                member.size, member.mode = len(data), mode
+                out.addfile(member, BytesIO(data))
+        sha = hashlib.sha256(archive.read_bytes()).hexdigest()
+        archive.with_name(archive.name + ".sha256").write_text(f"{sha}  {archive.name}\n")
+        return archive, sha
+
+    def test_exact_own_template_two_recipes_and_aur_staging(self):
+        with tempfile.TemporaryDirectory() as temp:
+            root = Path(temp)
+            archive, sha = self.archive(root)
+            spec_template = (ROOT / "packaging/rpm" / f"{PACKAGE}.spec").read_bytes()
+            for channel in ("copr", "obs"):
+                spec, result = prepare_rpm(PRODUCT, channel, "1.2.3", "a"*40, archive, spec_template)
+                self.assertIn(f"Release: 1.{channel}%{{?dist}}".encode(), spec)
+                self.assertEqual(result["source"]["sha256"], sha)
+                self.assertEqual(result["source_authority"], "unpublished_candidate")
+                self.assertEqual(result["state"], "prepared_not_submitted")
+            recipe, result = prepare_aur(PRODUCT, "1.2.3", "a"*40, archive)
+            self.assertEqual(result["pkgname"], BINARY + "-bin")
+            self.assertEqual(result["source"]["sha256"], sha)
+            work = root / "work"; work.mkdir()
+            stage_aur(work, archive, recipe, result)
+            source = work / "src" / f"{PRODUCT}-1.2.3-linux-x64"
+            package = work / "pkg"
+            validate_aur_stage(PRODUCT, source, package)
+            (package / f"usr/bin/{BINARY}").write_bytes(b"tampered")
+            with self.assertRaises(ValueError):
+                validate_aur_stage(PRODUCT, source, package)
+            with self.assertRaises(ValueError):
+                prepare_rpm(PRODUCT, "copr", "1.2.3", "a"*40, archive, spec_template+b"changed")
+
+    def test_workflow_uses_exact_existing_candidate_without_new_build_or_transport(self):
+        text = (ROOT / ".github/workflows" / WORKFLOW).read_text()
+        integrity = text.index("id: package_integrity")
+        rpm = text.index("name: Native RPM transaction acceptance", integrity)
+        start = text.index("name: Verify local COPR, OBS and AUR channel recipes", rpm)
+        end = text.index("uses: actions/upload-artifact", start)
+        self.assertLess(integrity, rpm)
+        self.assertLess(rpm, start)
+        self.assertLess(start, end)
+        block = text[start:end]
+        for field in ("scripts/verify_linux_channel_recipes.py", "--commit", "$GITHUB_SHA",
+                      f"--product {PRODUCT}", f"packaging/rpm/{PACKAGE}.spec",
+                      "--work-root", "$RUNNER_TEMP"):
+            self.assertIn(field, block)
+        for forbidden in ("continue-on-error", "if:", "|| true", "cargo tauri build",
+                          "copr-cli", "osc commit", "latest.json", "snapcraft upload"):
+            self.assertNotIn(forbidden, block)
+
+
+if __name__ == "__main__":
+    unittest.main()
