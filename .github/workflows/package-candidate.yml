@@ -72,6 +72,15 @@ jobs:
           python3 scripts/finalize_linux_candidate.py --output "$CANDIDATE_OUT" --version "$VERSION" --commit "$GITHUB_SHA"
           cd "$CANDIDATE_OUT"
           sha256sum --check ./*.sha256
+      - name: Native DEB transaction acceptance (Ubuntu)
+        shell: bash
+        env:
+          CANDIDATE_OUT: ${{ runner.temp }}/cfvigil-candidate
+        run: |
+          set -euo pipefail
+          VERSION="$(node scripts/candidate-version.mjs --check)"
+          # First official version: no earlier verified DEB exists.
+          bash scripts/deb_native_acceptance.sh cf-vigil "$VERSION" "$CANDIDATE_OUT"
       - name: Native RPM transaction acceptance (Fedora and openSUSE)
         shell: bash
         env:
