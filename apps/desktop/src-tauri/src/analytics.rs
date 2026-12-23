@@ -26,9 +26,25 @@ pub struct Spike {
     pub ratio: f64,
 }
 
+#[derive(Default)]
 pub struct MetricsScan {
     pub spikes: HashMap<String, Spike>,
     pub unverified: HashSet<String>,
+    /// Workers whose complete analytics batch confirms no active spike.
+    pub verified_clear: HashSet<String>,
+}
+
+impl MetricsScan {
+    fn record_batch(&mut self, names: &[String], result: Result<HashMap<String, Spike>, String>) {
+        match result {
+            Ok(spikes) => {
+                self.verified_clear.extend(names.iter()
+                    .filter(|name| !spikes.contains_key(*name)).cloned());
+                self.spikes.extend(spikes);
+            }
+            Err(_) => self.unverified.extend(names.iter().cloned()),
+        }
+    }
 }
 
 fn worker_name_safe(name: &str) -> bool {
@@ -139,7 +155,7 @@ async fn query_spikes_at(
     budget: &ApiBudget, endpoint: &str,
 ) -> Result<MetricsScan, String> {
     if allowed_workers.is_empty() {
-        return Ok(MetricsScan { spikes: HashMap::new(), unverified: HashSet::new() });
+        return Ok(MetricsScan::default());
     }
     if allowed_workers.len() > MAX_WORKERS {
         return Err(msg::ANALYTICS_TOO_MANY.into());
@@ -155,7 +171,7 @@ async fn query_spikes_at(
     #[cfg(test)]
     let client = client.no_proxy(); // Loopback tests must never use a host proxy.
     let http = client.build().map_err(|_| msg::ANALYTICS_CLIENT_INIT)?;
-    let mut scan = MetricsScan { spikes: HashMap::new(), unverified: HashSet::new() };
+    let mut scan = MetricsScan::default();
     for batch in names.chunks(MAX_BATCH) {
         let query = create_query(account, batch, &recent_start.to_rfc3339(),
             &recent_end.to_rfc3339(), &baseline_start.to_rfc3339())?;
@@ -177,10 +193,7 @@ async fn query_spikes_at(
                 .map_err(|_| msg::ANALYTICS_JSON.to_string())?;
             parse_batch(&body, batch)
         }.await;
-        match attempt {
-            Ok(spikes) => scan.spikes.extend(spikes),
-            Err(_) => scan.unverified.extend(batch.iter().cloned()),
-        }
+        scan.record_batch(batch, attempt);
     }
     Ok(scan)
 }
@@ -271,6 +284,25 @@ mod tests {
         let result = parse_batch(&response, &["growth-api".into(), "dailygouda".into()]).unwrap();
         assert_eq!(result.len(), 1);
         assert!(result.contains_key("growth-api"));
+    }
+
+    #[test]
+    fn only_successful_parsed_batches_mark_workers_clear() {
+        let names = ["spike".into(), "clear".into()];
+        let response = json!({"data":{"viewer":{"accounts":[{
+            "r0":[{"sum":{"requests":200,"errors":70}}],
+            "b0":[{"sum":{"requests":1000,"errors":10}}],
+            "r1":[{"sum":{"requests":200,"errors":0}}],
+            "b1":[{"sum":{"requests":1000,"errors":10}}]
+        }]}}});
+        let mut scan = MetricsScan::default();
+        scan.record_batch(&names, parse_batch(&response, &names));
+        let denied = ["denied".into()];
+        scan.record_batch(&denied, parse_batch(&json!({"errors":[{"message":"denied"}]}), &denied));
+        assert!(scan.spikes.contains_key("spike"));
+        assert_eq!(scan.verified_clear, HashSet::from(["clear".into()]));
+        assert_eq!(scan.unverified, HashSet::from(["denied".into()]));
+        assert!(!scan.verified_clear.contains("absent"));
     }
 
     #[test]

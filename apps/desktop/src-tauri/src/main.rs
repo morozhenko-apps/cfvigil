@@ -804,7 +804,7 @@ async fn refresh_once(app: AppHandle, budget: &ApiBudget) -> bool {
         discovery.workers_complete, discovery.pages_complete);
     // Metrics never probe the deployed application. Unavailable analytics
     // leave deployment status unchanged rather than inventing an incident.
-    match analytics::query_spikes(&config.account_id, &token, &worker_names, budget).await {
+    let verified_runtime_clear = match analytics::query_spikes(&config.account_id, &token, &worker_names, budget).await {
         Ok(scan) => {
             for resource in resources.iter_mut().filter(|resource| resource.kind == "worker") {
                 if let Some(spike) = scan.spikes.get(&resource.name) {
@@ -827,6 +827,7 @@ async fn refresh_once(app: AppHandle, budget: &ApiBudget) -> bool {
                     }
                 }
             }
+            scan.verified_clear
         }
         Err(_) => {
             // Total analytics failure also cannot confirm a recovery.
@@ -840,8 +841,9 @@ async fn refresh_once(app: AppHandle, budget: &ApiBudget) -> bool {
                     resource.attempt_id = old.attempt_id.clone();
                 }
             }
+            HashSet::new()
         }
-    }
+    };
     let verified_zones = match security::detect(&config.account_id, &token, budget).await {
         Ok(mut report) => {
             for current in &mut report.incidents {
@@ -893,7 +895,9 @@ async fn refresh_once(app: AppHandle, budget: &ApiBudget) -> bool {
             // A stale startup roster exists for fast display, not for
             // manufacturing notifications about old provider attempts.
             Some(old) if old.detail == msg::DATA_STALE && old.attempt_id.is_empty() => None,
-            Some(old) => incident_policy::describe_transition(old, current),
+            Some(old) => incident_policy::describe_transition(
+                old, current, current.kind == "worker" && verified_runtime_clear.contains(&current.name),
+            ),
             None => incident_policy::initial_security_event(current),
         };
         let Some(message) = message else { continue; };

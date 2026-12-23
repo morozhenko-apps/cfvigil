@@ -13,7 +13,11 @@ fn runtime_spike(resource: &Resource) -> bool {
         || resource.attempt_id == "runtime-error-spike"
 }
 
-pub fn describe_transition(old: &Resource, current: &Resource) -> Option<&'static str> {
+pub fn describe_transition(
+    old: &Resource,
+    current: &Resource,
+    verified_runtime_clear: bool,
+) -> Option<&'static str> {
     // An analytics outage or app restart can turn a known WAF alert grey.
     // Its return to red is continuation, not a fresh notification.
     if old.kind == "zone" && old.attempt_id == "waf-block-spike" && waf_spike(current) {
@@ -30,18 +34,16 @@ pub fn describe_transition(old: &Resource, current: &Resource) -> Option<&'stati
     if had_spike && has_spike {
         return None;
     }
-    // Analytics outage is not a verified recovery.
-    if had_spike && current.status == "unknown" {
-        return None;
+    // Deployment status is independent of analytics. Only a verified
+    // non-spiking analytics batch can clear an active runtime incident.
+    if had_spike {
+        return verified_runtime_clear.then_some(msg::EVENT_RUNTIME_RECOVERY);
     }
     if old.status == current.status && old.attempt_id == current.attempt_id {
         return None;
     }
     if has_spike {
         return Some(msg::EVENT_RUNTIME_SPIKE);
-    }
-    if had_spike {
-        return Some(msg::EVENT_RUNTIME_RECOVERY);
     }
     match current.status.as_str() {
         "failed" => Some(msg::EVENT_BUILD_FAILURE),
@@ -96,14 +98,14 @@ mod tests {
     fn new_running_build_supersedes_old_failure() {
         let old = make("failed", "build-1", "Cloudflare build");
         let new = make("deploying", "build-2", "Cloudflare build");
-        assert_eq!(describe_transition(&old, &new), Some("New Cloudflare build/deployment started"));
+        assert_eq!(describe_transition(&old, &new, false), Some("New Cloudflare build/deployment started"));
         assert!(!should_notify(&new, "New Cloudflare build/deployment started"));
     }
 
     #[test]
     fn repeated_failed_build_does_not_notify() {
         let failed = make("failed", "build-1", "Cloudflare build");
-        assert_eq!(describe_transition(&failed, &failed), None);
+        assert_eq!(describe_transition(&failed, &failed, false), None);
     }
 
     #[test]
@@ -111,17 +113,42 @@ mod tests {
         let baseline = make("healthy", "build-1", "Cloudflare build");
         let spike = make("failed", "runtime-error-spike", "Workers errors spiking: 30 errors / 120 requests");
         let ongoing = make("failed", "runtime-error-spike", "Workers errors spiking: 40 errors / 140 requests");
-        let message = describe_transition(&baseline, &spike).unwrap();
+        let message = describe_transition(&baseline, &spike, false).unwrap();
         assert_eq!(message, "Workers runtime error spike detected");
         assert!(should_notify(&spike, message));
-        assert_eq!(describe_transition(&spike, &ongoing), None);
+        assert_eq!(describe_transition(&spike, &ongoing, false), None);
+    }
+
+    #[test]
+    fn verified_clear_rearms_later_spike_even_when_deployment_is_unknown() {
+        use crate::incident_store::NotificationWindow;
+        let stable = make("healthy", "build-a", "Build verified");
+        let spike = make("failed", "runtime-error-spike", "Workers errors spiking: 20");
+        // Deployment unknown, but a successful independent analytics query
+        // has confirmed that the runtime spike cleared.
+        let cleared = make("unknown", "", "Deployment data unavailable");
+        let mut window = NotificationWindow::default();
+        let event = describe_transition(&stable, &spike, false).unwrap();
+        let identity = notification_identity(&spike, event).unwrap();
+        assert!(window.insert(identity.clone()));
+        assert_eq!(describe_transition(&spike, &cleared, false), None);
+        assert!(window.ids().contains(&identity));
+        let healthy_without_analytics = make("healthy", "build-b", "Build verified");
+        assert_eq!(describe_transition(&spike, &healthy_without_analytics, false), None);
+        assert!(window.ids().contains(&identity));
+        let recovery = describe_transition(&spike, &cleared, true);
+        assert_eq!(recovery, Some(msg::EVENT_RUNTIME_RECOVERY));
+        assert!(window.remove(&identity));
+        let next = describe_transition(&cleared, &spike, false).unwrap();
+        assert_eq!(next, msg::EVENT_RUNTIME_SPIKE);
+        assert!(window.insert(notification_identity(&spike, next).unwrap()));
     }
 
     #[test]
     fn resolving_spike_does_not_claim_a_deployment_happened() {
         let spike = make("failed", "runtime-error-spike", "Workers errors spiking: 24 errors / 100 requests");
         let recovered = make("healthy", "build-1", "Cloudflare build");
-        let message = describe_transition(&spike, &recovered).unwrap();
+        let message = describe_transition(&spike, &recovered, true).unwrap();
         assert_eq!(message, "Workers runtime error spike cleared");
         assert!(!should_notify(&recovered, message));
     }
@@ -132,9 +159,9 @@ mod tests {
         let offline = make("unknown", "runtime-error-spike", "Workers analytics unavailable");
         let resuming = make("failed", "runtime-error-spike", "Workers errors spiking: 31 errors / 123 requests");
         let resolved = make("healthy", "build-12", "Cloudflare build");
-        assert_eq!(describe_transition(&incident, &offline), None);
-        assert_eq!(describe_transition(&offline, &resuming), None);
-        assert_eq!(describe_transition(&offline, &resolved), Some("Workers runtime error spike cleared"));
+        assert_eq!(describe_transition(&incident, &offline, false), None);
+        assert_eq!(describe_transition(&offline, &resuming, false), None);
+        assert_eq!(describe_transition(&offline, &resolved, true), Some("Workers runtime error spike cleared"));
     }
 
     #[test]
@@ -158,11 +185,11 @@ mod tests {
         assert_eq!(initial_security_event(&waf), Some("WAF block spike detected"));
         assert_eq!(notification_identity(&waf,"WAF block spike detected"),
             Some("zone:eeeeeeeeeeeeeeeeeeeeeeeeeeeeeeee:waf-spike".into()));
-        assert_eq!(describe_transition(&waf, &waf), None);
+        assert_eq!(describe_transition(&waf, &waf, false), None);
         let mut unknown = waf.clone();
         unknown.status = "unknown".into();
-        assert_eq!(describe_transition(&waf,&unknown), None);
-        assert_eq!(describe_transition(&unknown, &waf), None);
+        assert_eq!(describe_transition(&waf, &unknown, false), None);
+        assert_eq!(describe_transition(&unknown, &waf, false), None);
         let mut new_zone = waf.clone();
         new_zone.key = "zone:new".into();
         assert_eq!(initial_security_event(&new_zone), Some("WAF block spike detected"));
@@ -172,7 +199,7 @@ mod tests {
     fn unknown_to_unknown_and_unknown_status_are_silent() {
         let a = make("unknown", "", "No build data");
         let b = make("unknown", "new-id", "No build data");
-        assert_eq!(describe_transition(&a, &b), None);
+        assert_eq!(describe_transition(&a, &b, false), None);
     }
     #[test]
     fn given_each_latest_attempt_transition_when_classifying_then_only_verified_events_are_emitted() {
@@ -192,7 +219,7 @@ mod tests {
         for (before, first_id, after, next_id, expected) in scenarios {
             let old = make(before, first_id, "Latest verified attempt");
             let next = make(after, next_id, "Latest verified attempt");
-            assert_eq!(describe_transition(&old,&next),expected,
+            assert_eq!(describe_transition(&old, &next, false),expected,
                 "{before}:{first_id} -> {after}:{next_id}");
         }
     }
@@ -225,11 +252,11 @@ mod tests {
         let stale = make("unknown","runtime-error-spike","Workers analytics unavailable");
         let retry = make("failed","runtime-error-spike","Workers errors spiking: 40");
         let recovered = make("healthy","build-2","Build verified");
-        assert_eq!(describe_transition(&stable,&spike),Some(msg::EVENT_RUNTIME_SPIKE));
-        assert_eq!(describe_transition(&spike,&stale),None);
-        assert_eq!(describe_transition(&stale,&retry),None);
-        assert_eq!(describe_transition(&retry,&recovered),Some(msg::EVENT_RUNTIME_RECOVERY));
-        assert_eq!(describe_transition(&stale,&recovered),Some(msg::EVENT_RUNTIME_RECOVERY));
+        assert_eq!(describe_transition(&stable, &spike, false),Some(msg::EVENT_RUNTIME_SPIKE));
+        assert_eq!(describe_transition(&spike, &stale, false),None);
+        assert_eq!(describe_transition(&stale, &retry, false),None);
+        assert_eq!(describe_transition(&retry, &recovered, true),Some(msg::EVENT_RUNTIME_RECOVERY));
+        assert_eq!(describe_transition(&stale, &recovered, true),Some(msg::EVENT_RUNTIME_RECOVERY));
         assert!(notification_identity(&stale,msg::EVENT_RUNTIME_SPIKE).is_none());
     }
 
@@ -242,12 +269,12 @@ mod tests {
         waf.status = "failed".into();
         waf.attempt_id = "waf-block-spike".into();
         waf.detail = "WAF blocks spiking: 10".into();
-        assert_eq!(describe_transition(&initial,&waf),Some(msg::EVENT_WAF_SPIKE));
+        assert_eq!(describe_transition(&initial, &waf, false),Some(msg::EVENT_WAF_SPIKE));
         assert_eq!(initial_security_event(&waf),Some(msg::EVENT_WAF_SPIKE));
         let mut unverified = waf.clone();
         unverified.status = "unknown".into();
-        assert_eq!(describe_transition(&waf,&unverified),None);
-        assert_eq!(describe_transition(&unverified,&waf),None);
+        assert_eq!(describe_transition(&waf, &unverified, false),None);
+        assert_eq!(describe_transition(&unverified, &waf, false),None);
         assert_eq!(notification_identity(&waf,msg::EVENT_WAF_SPIKE),
             Some("zone:aabbcc:waf-spike".to_owned()));
     }
@@ -294,7 +321,7 @@ mod tests {
         ];
         let mut emitted=Vec::<String>::new();
         for (old,current,expected,notifies_new) in transitions {
-            let event=describe_transition(old,current);
+            let event=describe_transition(old, current, false);
             assert_eq!(event,expected,
                 "{}:{} -> {}:{}",old.status,old.attempt_id,
                 current.status,current.attempt_id);
@@ -330,9 +357,9 @@ mod tests {
         assert_eq!(message,msg::EVENT_WAF_SPIKE);
         let identity=notification_identity(&spike,message).unwrap();
         assert!(window.insert(identity.clone()));
-        assert_eq!(describe_transition(&spike,&unavailable),None);
-        assert_eq!(describe_transition(&unavailable,&continuing),None);
-        assert_eq!(describe_transition(&continuing,&continuing),None);
+        assert_eq!(describe_transition(&spike, &unavailable, false),None);
+        assert_eq!(describe_transition(&unavailable, &continuing, false),None);
+        assert_eq!(describe_transition(&continuing, &continuing, false),None);
         assert!(!window.insert(identity.clone()));
         assert_eq!(window.ids(),vec![identity.clone()]);
         // The caller must confirm this exact zone in its verified-zone set
