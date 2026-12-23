@@ -190,3 +190,5 @@ No repeated CI polling after explicit marker push. Await owner native review.
 
 Validate DEB, AppImage, TAR.GZ and RPM candidates from one dev build.
 Verify exact payload, metadata and checksums; no publication.
+
+Revalidate the complete Linux candidate with the bundled Tauri asset plugin.

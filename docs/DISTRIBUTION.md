@@ -12,8 +12,9 @@ Release files are grouped by **platform only**. Linux's flat APT index and signe
 
 The existing marker-gated development package job builds DEB and AppImage
 once and derives an x86_64 TAR.GZ and RPM from the same checksum-verified DEB.
-The archive includes the original binary, launcher and icon, Apache LICENSE
-and NOTICE, and a rootless launcher. The RPM uses the canonical `cf-vigil`
+The archive includes the original binary, launcher, icon and Tauri-bundled
+private GStreamer asset plugin, Apache LICENSE and NOTICE, and a rootless
+launcher that exposes the private plugin directory. The RPM uses the canonical `cf-vigil`
 package identity, keeps exact application bytes and automatic versioned ELF
 requirements, and installs the license and notice without package scriptlets.
 Validate the exact payload and metadata and add all four descriptors to the

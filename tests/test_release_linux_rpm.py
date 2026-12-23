@@ -46,7 +46,7 @@ class RpmReadbackContract(unittest.TestCase):
         altered = [(len(entries) - 1, (entries[-1][0], b"bad bytes", entries[-1][2])),
                    (len(entries) - 1, (entries[-1][0], entries[-1][1], stat.S_IFLNK | 0o777)),
                    (len(entries) - 1, (entries[-1][0], entries[-1][1], stat.S_IFREG | 0o777)),
-                   (0, (entries[0][0], b"", stat.S_IFDIR | 0o755))]
+                   (0, (entries[0][0], b"", stat.S_IFDIR | 0o777))]
         for index, replacement in altered:
             with self.subTest(replacement=replacement):
                 candidate = entries.copy()

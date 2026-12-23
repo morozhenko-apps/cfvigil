@@ -27,6 +27,7 @@ Read-only desktop companion for Cloudflare Workers and Pages.
 
 %install
 install -Dm755 usr/bin/cfvigil %{buildroot}/usr/bin/cfvigil
+install -Dm644 usr/lib/CFVigil/gstreamer-1.0/libgsttauriasset.so %{buildroot}/usr/lib/CFVigil/gstreamer-1.0/libgsttauriasset.so
 install -Dm644 usr/share/applications/CFVigil.desktop %{buildroot}/usr/share/applications/CFVigil.desktop
 install -Dm644 usr/share/icons/hicolor/256x256/apps/cfvigil.png %{buildroot}/usr/share/icons/hicolor/256x256/apps/cfvigil.png
 install -Dm644 LICENSE %{buildroot}/usr/share/licenses/cf-vigil/LICENSE
@@ -36,5 +37,8 @@ install -Dm644 NOTICE %{buildroot}/usr/share/licenses/cf-vigil/NOTICE
 %license /usr/share/licenses/cf-vigil/LICENSE
 %license /usr/share/licenses/cf-vigil/NOTICE
 /usr/bin/cfvigil
+%dir /usr/lib/CFVigil
+%dir /usr/lib/CFVigil/gstreamer-1.0
+/usr/lib/CFVigil/gstreamer-1.0/libgsttauriasset.so
 /usr/share/applications/CFVigil.desktop
 /usr/share/icons/hicolor/256x256/apps/cfvigil.png
