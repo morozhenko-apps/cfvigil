@@ -1,6 +1,7 @@
 //! A minimal native KDE Wayland popup adapted from RepoTicker's proven GTK3
 //! Layer Shell approach. The existing Tauri WebView is reparented into a
 //! bottom-right anchored layer surface before its first presentation.
+use crate::card_height::validate_popup_height;
 use gtk::gdk::{Geometry, Gravity, WindowHints};
 use gtk::prelude::*;
 use gtk_layer_shell::{Edge, KeyboardMode, Layer, LayerShell};
@@ -31,7 +32,7 @@ impl Default for CardPosition {
 const WIDTH: i32 = 390;
 // The five 70px controls plus 10px padding and 1px border on each edge.
 // Compact content must not inherit the expanded drawer's empty headroom.
-const COMPACT_HEIGHT: i32 = 92;
+const COMPACT_HEIGHT: i32 = crate::card_height::COMPACT_HEIGHT as i32;
 static ENABLED: AtomicBool = AtomicBool::new(false);
 static VISIBLE: AtomicBool = AtomicBool::new(false);
 static HEIGHT: AtomicI32 = AtomicI32::new(COMPACT_HEIGHT);
@@ -236,7 +237,7 @@ fn apply_height(window: &gtk::ApplicationWindow, height: i32) -> Result<(), Stri
 }
 
 pub fn request_resize(app: &AppHandle, height: i32) -> Result<(), String> {
-    if height != COMPACT_HEIGHT && height != 510 { return Err("Invalid popup height".into()); }
+    validate_popup_height(height)?;
     on_main(app, move |window| {
         if let Err(err) = apply_height(window, height) {
             eprintln!("CFVigil popup resize: {err}");
@@ -245,7 +246,7 @@ pub fn request_resize(app: &AppHandle, height: i32) -> Result<(), String> {
 }
 
 pub async fn resize(app: AppHandle, height: i32) -> Result<(), String> {
-    if height != COMPACT_HEIGHT && height != 510 { return Err("Invalid popup height".into()); }
+    validate_popup_height(height)?;
     let (send, receive) = std::sync::mpsc::sync_channel(1);
     app.run_on_main_thread(move || {
         let value = CARD.with(|slot| {
@@ -346,3 +347,76 @@ pub async fn stop_drag(app: &AppHandle) -> Result<(), String> {
         .map_err(|_| "Native drag stop confirmation failed".to_owned())?
 }
 
+#[cfg(test)]
+mod native_resize_tests {
+    use super::*;
+    use std::time::{Duration, Instant};
+
+    // Opt-in because CI workers do not supply a Wayland compositor. This
+    // exercises the native geometry path against an isolated real layer shell.
+    #[test]
+    #[ignore = "requires an isolated Wayland layer-shell compositor"]
+    fn real_layer_shell_grows_and_shrinks_bounded_card() {
+        gtk::init().expect("GTK initialization");
+        assert!(gtk_layer_shell::is_supported(), "layer shell not available");
+        let application = gtk::Application::new(
+            Some("com.morozhenko.cfvigil.resize-test"),
+            gtk::gio::ApplicationFlags::NON_UNIQUE,
+        );
+        application.register(None::<&gtk::gio::Cancellable>).unwrap();
+        let card = gtk::ApplicationWindow::new(&application);
+        card.set_decorated(false);
+        card.set_resizable(true);
+        let viewport = gtk::ScrolledWindow::new(None::<&gtk::Adjustment>, None::<&gtk::Adjustment>);
+        viewport.set_policy(gtk::PolicyType::Never, gtk::PolicyType::Never);
+        viewport.set_propagate_natural_height(false);
+        viewport.set_propagate_natural_width(false);
+        viewport.set_min_content_width(WIDTH);
+        viewport.set_max_content_width(WIDTH);
+        viewport.set_min_content_height(COMPACT_HEIGHT);
+        viewport.set_max_content_height(COMPACT_HEIGHT);
+        viewport.set_size_request(WIDTH, COMPACT_HEIGHT);
+        let content = gtk::Box::new(gtk::Orientation::Vertical, 0);
+        content.set_size_request(WIDTH, COMPACT_HEIGHT);
+        viewport.add(&content);
+        card.add(&viewport);
+        CONTENT.with(|slot| *slot.borrow_mut() = Some(content));
+        HEIGHT.store(COMPACT_HEIGHT, Ordering::Release);
+        MARGINS.with(|slot| *slot.borrow_mut() = (46, 10));
+        apply_geometry(&card, COMPACT_HEIGHT);
+        card.init_layer_shell();
+        card.set_namespace("cfvigil-resize-test");
+        card.set_layer(Layer::Top);
+        card.set_anchor(Edge::Bottom, true);
+        card.set_anchor(Edge::Right, true);
+        card.set_layer_shell_margin(Edge::Bottom, 46);
+        card.set_layer_shell_margin(Edge::Right, 10);
+        card.show_all();
+
+        // Both expansion to a short or long list and search-induced shrinking
+        // must reach actual allocations while maintaining the bottom anchor.
+        for height in [92, 190, 221, 510, 142, 92, 92] {
+            validate_popup_height(height).unwrap();
+            apply_height(&card, height).unwrap();
+            let deadline = Instant::now() + Duration::from_secs(5);
+            loop {
+                while gtk::events_pending() {
+                    gtk::main_iteration_do(false);
+                }
+                if card.allocated_height() == height && card.allocated_width() == WIDTH {
+                    break;
+                }
+                assert!(Instant::now() < deadline, "wanted {height}, allocated {}x{}", card.allocated_width(), card.allocated_height());
+                std::thread::sleep(Duration::from_millis(10));
+            }
+            assert_eq!(viewport.min_content_height(), height);
+            assert_eq!(viewport.max_content_height(), height);
+            assert!(card.is_anchor(Edge::Bottom));
+            assert!(card.is_anchor(Edge::Right));
+            assert_eq!(card.layer_shell_margin(Edge::Bottom), 46);
+            assert_eq!(card.layer_shell_margin(Edge::Right), 10);
+        }
+        CONTENT.with(|slot| *slot.borrow_mut() = None);
+        card.close();
+    }
+}
