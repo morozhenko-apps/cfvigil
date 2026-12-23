@@ -426,12 +426,20 @@ impl Cloudflare {
                 );
                 for ((name, tag, _), active_result) in group.iter()
                     .zip([a,b,c,d].into_iter().flatten()) {
-                    let build = production_worker_build(latest.get(tag).or_else(|| latest.get(name)));
+                    let latest_build = latest.get(tag).or_else(|| latest.get(name));
+                    let build = production_worker_build(latest_build);
+                    // The batched latest-build endpoint includes previews.
+                    // Excluding a preview is NOT evidence that no newer
+                    // production attempt exists. Keep that status unverified.
+                    let preview_excluded = latest_build.is_some() && build.is_none();
                     let active = active_result.as_ref().ok()
                         .and_then(|(result, _)| result.get("deployments"))
                         .and_then(Value::as_array);
                     let deployment_known = active_result.is_ok() && active.is_some();
-                    let builds_known = checked_tags.contains(tag);
+                    let builds_known = checked_tags.contains(tag) && !preview_excluded;
+                    if preview_excluded && !warnings.iter().any(|w| w.starts_with("Workers Builds:")) {
+                        warnings.push("Workers Builds: production attempt unavailable after preview".into());
+                    }
                     if !deployment_known || !builds_known {
                         complete = false;
                         if !deployment_known && !warnings.iter().any(|w| w.starts_with("Worker deployments:")) {

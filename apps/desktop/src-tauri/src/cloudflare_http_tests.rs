@@ -687,3 +687,54 @@ async fn pages_production_query_excludes_newer_preview_result() {
     assert_eq!(page.attempt_id,"live");
     assert!(server.paths().iter().any(|p|p.ends_with("?env=production")));
 }
+
+#[tokio::test]
+async fn given_latest_worker_build_is_preview_when_production_history_is_not_available_then_never_false_green() {
+    for preview_status in ["queued", "running", "stopped"] {
+        let account = "a".repeat(32);
+        let tag = "b".repeat(32);
+        let other_tag = "c".repeat(32);
+        let account_copy = account.clone();
+        let server = Loopback::start(move |path| {
+            let base = format!("/accounts/{account_copy}");
+            if path == format!("{base}/workers/scripts") {
+                okay(json!([
+                    {"id":"worker-preview","tag":"b".repeat(32)},
+                    {"id":"worker-production","tag":"c".repeat(32)},
+                ]))
+            } else if path == format!("{base}/pages/projects") {
+                pages(json!([]), 1)
+            } else if path.starts_with(&format!("{base}/builds/builds/latest?")) {
+                okay(json!({"builds": {
+                    ("b".repeat(32)): {
+                        "build_trigger_metadata":{"build_trigger_source":"pull_request"},
+                        "created_on":"2026-10-26T12:02:00Z",
+                        "status":preview_status, "build_outcome":"fail",
+                        "build_uuid":"182bd5e5-6e1a-4fe4-a799-aa6d9a6ab26e"
+                    },
+                    ("c".repeat(32)): {
+                        "build_trigger_metadata":{"build_trigger_source":"push"},
+                        "created_on":"2026-10-26T12:01:00Z",
+                        "status":"stopped", "build_outcome":"fail",
+                        "build_uuid":"282bd5e5-6e1a-4fe4-a799-aa6d9a6ab26e"
+                    }
+                }}))
+            } else if path.ends_with("/deployments?page=1&per_page=1") {
+                okay(json!({"deployments":[{"id":"older-serving","created_on":"2026-10-26T12:00:00Z"}]}))
+            } else { panic!("unexpected local endpoint: {path}"); }
+        });
+        let result = server.client().discover(&account, "test-only-token", &ApiBudget::new()).await.unwrap();
+        let preview = result.resources.iter().find(|r| r.key == "worker:worker-preview").unwrap();
+        assert_eq!(preview.status, "unknown", "preview does not prove production status");
+        assert!(!result.complete);
+        assert!(result.workers_complete && result.pages_complete);
+        assert!(preview.attempt_id.is_empty());
+        assert_eq!(preview.detail, msg::DETAIL_BUILDS_UNAVAILABLE);
+        let production = result.resources.iter().find(|r| r.key == "worker:worker-production").unwrap();
+        assert_eq!(production.status, "failed");
+        assert!(result.warnings.iter().any(|w| w.starts_with("Workers Builds:")));
+        let paths = server.paths();
+        assert_eq!(paths.len(), 5);
+        assert!(paths.iter().any(|p| p.contains(&format!("external_script_ids={tag},{other_tag}"))));
+    }
+}
