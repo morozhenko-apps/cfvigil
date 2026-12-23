@@ -1,5 +1,8 @@
 """Product integration of the common local-only Linux channel recipe gate."""
 import hashlib
+import os
+import subprocess
+from unittest.mock import patch
 from io import BytesIO
 from pathlib import Path
 import sys
@@ -10,6 +13,7 @@ import unittest
 ROOT = Path(__file__).resolve().parents[1]
 sys.path.insert(0, str(ROOT / "scripts"))
 from aur_channel_recipe import prepare_candidate as prepare_aur
+import aur_native_acceptance as native_aur
 from rpm_channel_recipe import prepare_candidate as prepare_rpm
 from verify_linux_channel_recipes import stage_aur, validate_aur_stage
 
@@ -76,7 +80,13 @@ class LinuxChannelDryrunContract(unittest.TestCase):
         integrity = text.index("id: package_integrity")
         rpm = text.index("name: Native RPM transaction acceptance", integrity)
         start = text.index("name: Verify local COPR, OBS and AUR channel recipes", rpm)
-        end = text.index("uses: actions/upload-artifact", start)
+        native = text.index("name: Native Arch AUR package transaction acceptance", start)
+        end = text.index("uses: actions/upload-artifact", native)
+        self.assertLess(start, native)
+        self.assertLess(native, end)
+        self.assertIn("scripts/aur_native_acceptance.py", text[native:end])
+        self.assertIn(f"--product {PRODUCT}", text[native:end])
+        self.assertIn(f"/{PRODUCT}-${{VERSION}}-linux-x64.tar.gz", text[native:end])
         self.assertLess(integrity, rpm)
         self.assertLess(rpm, start)
         self.assertLess(start, end)
@@ -88,6 +98,22 @@ class LinuxChannelDryrunContract(unittest.TestCase):
         for forbidden in ("continue-on-error", "if:", "|| true", "cargo tauri build",
                           "copr-cli", "osc commit", "latest.json", "snapcraft upload"):
             self.assertNotIn(forbidden, block)
+
+    def test_native_arch_admission_and_tamper_refusal(self):
+        with tempfile.TemporaryDirectory() as temp:
+            archive, sha = self.archive(Path(temp))
+            env = {"GITHUB_ACTIONS": "true", "RUNNER_ENVIRONMENT": "github-hosted",
+                   "GITHUB_REF": "refs/heads/dev", "GITHUB_RUN_ID": "1",
+                   "GITHUB_RUN_ATTEMPT": "1", "RUNNER_TEMP": temp}
+            with patch.dict(os.environ, {}, clear=True):
+                with self.assertRaisesRegex(ValueError, "GitHub-hosted dev"):
+                    native_aur.admission(archive)
+            archive.write_bytes(archive.read_bytes() + b"tampered")
+            with patch.dict(os.environ, env, clear=True), patch.object(native_aur.subprocess, "run") as runner:
+                with self.assertRaises(ValueError):
+                    native_aur.verify(PRODUCT, "1.2.3", "a" * 40, archive)
+                runner.assert_not_called()
+        subprocess.run(["bash", "-n", str(ROOT / "scripts/aur_native_acceptance.sh")], check=True)
 
 
 if __name__ == "__main__":
