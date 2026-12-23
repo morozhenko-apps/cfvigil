@@ -16,6 +16,7 @@ import subprocess
 import time
 import urllib.request
 import zlib
+from public_release_manifest import parse as parse_public_manifest
 
 BUCKET = "app-dist"
 PREFIX = "dist/CFVigil/"
@@ -268,23 +269,21 @@ def source_map(release, apt, version, commit):
 
 
 def latest_manifest(immutable, version, commit):
-    """A small mutable pointer; never a second binary or an update signature."""
-    def item(key):
+    """The common pointer describes only the currently approved release targets."""
+    files = []
+    for platform, format_, key in (
+        ("linux", "deb", f"linux/cfvigil_{version}_amd64.deb"),
+        ("linux", "appimage", f"linux/CFVigil-{version}-linux-x64.AppImage"),
+        ("windows", "nsis", f"windows/CFVigil-Setup-{version}-win-x64.exe"),
+    ):
         file = immutable[key]
-        return {"url": BASE + key, "sha256": digest(file), "size": file.stat().st_size}
-    return {
-        "schema": 1, "product": "CFVigil",
-        "version": version, "tag": "v" + version, "commit": commit,
-        "files": {
-            "linux": {
-                "deb": item(f"linux/cfvigil_{version}_amd64.deb"),
-                "appimage": item(f"linux/CFVigil-{version}-linux-x64.AppImage"),
-            },
-            "windows": {
-                "installer": item(f"windows/CFVigil-Setup-{version}-win-x64.exe")
-            },
-        },
-    }
+        files.append({"platform": platform, "arch": "x64", "flavor": "desktop", "format": format_,
+                      "url": BASE + key, "sha256": digest(file), "size": safe_file(file)})
+    value = {"schema": 2, "product": "CFVigil", "version": version, "tag": "v" + version,
+             "commit": commit, "revision": None, "published_at": None, "release_notes": None, "files": files}
+    parse_public_manifest((json.dumps(value, indent=2, sort_keys=True) + "\n").encode(),
+                          "CFVigil", enabled_optional=[])
+    return value
 
 
 def content_type(path):
@@ -420,6 +419,8 @@ def current_pointer(client, snapshot):
         if len(data) > 65536:
             raise ValueError("Oversized existing latest pointer")
     row = json.loads(data, object_pairs_hook=unique_pointer_fields)
+    if isinstance(row, dict) and row.get("schema") == 2:
+        return parse_public_manifest(bytes(data), "CFVigil", enabled_optional=[])
     if (not isinstance(row, dict) or set(row) != {"schema", "product", "version", "tag", "commit", "files"}
             or type(row.get("schema")) is not int or row["schema"] != 1
             or row.get("product") != "CFVigil"
@@ -495,6 +496,8 @@ def publish(release, apt, version, commit, run_id, output, account, access_key, 
         if old_version > new_version:
             raise ValueError("Refusing to downgrade the accepted release")
         if old_version == new_version:
+            if prior.get("schema") != 2:
+                raise ValueError("Refusing to rewrite accepted legacy latest pointer")
             if prior != manifest:
                 raise ValueError("Conflicting accepted release identity")
             accepted = True

@@ -48,6 +48,12 @@ Public verification requests must identify the CFVigil release verifier with a d
 
 Temporary CI artifacts may be deleted only after the complete public readback receipt is verified. GitHub Releases carry explanatory metadata, not duplicated installers. The website must reject malformed or unavailable release pointers rather than invent a download URL.
 
+The next authorized forward release uses common public manifest schema 2 with
+exact existing DEB, AppImage and NSIS installer descriptors, including size and
+SHA-256. Legacy pointer admission remains read-only during transition; never
+rewrite accepted same-version metadata. Signed APT and package paths remain
+unchanged. TAR.GZ and RPM remain candidates only.
+
 ## Shared release transport
 
 Preserve the tag-only protected environment, dedicated APT subkey, conditional

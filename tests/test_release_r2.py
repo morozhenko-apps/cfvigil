@@ -312,11 +312,11 @@ class PublicationFixture(unittest.TestCase):
         self.assertEqual(manifest["version"], VERSION)
         self.assertEqual(manifest["tag"], "v" + VERSION)
         self.assertEqual(manifest["commit"], COMMIT)
-        values = [
-            manifest["files"]["linux"]["deb"],
-            manifest["files"]["linux"]["appimage"],
-            manifest["files"]["windows"]["installer"],
-        ]
+        self.assertEqual(manifest["schema"], 2)
+        self.assertIsNone(manifest["revision"])
+        values = manifest["files"]
+        self.assertEqual([(item["platform"],item["arch"],item["flavor"],item["format"]) for item in values],
+                         [("linux","x64","desktop","deb"),("linux","x64","desktop","appimage"),("windows","x64","desktop","nsis")])
         self.assertEqual(len(values), 3)
         for item in values:
             self.assertIn(item["url"].removeprefix(release.BASE), immutable)
@@ -410,6 +410,30 @@ class PublicationFixture(unittest.TestCase):
         _, _, destination = self.offline_publication(client_override=client)
         self.assertEqual(client.writes, initial)
         self.assertTrue(destination.exists())
+
+    def legacy_pointer(self):
+        immutable, _, _ = self.planned()
+        current = release.latest_manifest(immutable, VERSION, COMMIT)
+        files = [{k: d[k] for k in ("url", "sha256", "size")} for d in current["files"]]
+        return {"schema":1,"product":"CFVigil","version":VERSION,"tag":"v"+VERSION,"commit":COMMIT,
+                "files":{"linux":{"deb":files[0],"appimage":files[1]},"windows":{"installer":files[2]}}}
+
+    def test_same_version_legacy_pointer_is_never_rewritten(self):
+        client = UploadSafetyTests.FakeS3()
+        payload = json.dumps(self.legacy_pointer()).encode()
+        client.objects[release.PREFIX+"latest.json"] = (payload, {"sha256":sha(payload)})
+        with self.assertRaisesRegex(ValueError, "legacy latest pointer"):
+            self.offline_publication(client_override=client)
+        self.assertEqual(client.writes, [])
+
+    def test_older_legacy_pointer_advances_only_forward(self):
+        client = UploadSafetyTests.FakeS3()
+        payload = json.dumps(self.legacy_pointer()).replace(VERSION, "0.0.9").encode()
+        client.objects[release.PREFIX+"latest.json"] = (payload, {"sha256":sha(payload)})
+        _, seen, receipt = self.offline_publication(client_override=client)
+        self.assertTrue(receipt.exists())
+        self.assertEqual(seen[-1], "latest.json")
+        self.assertEqual(json.loads(client.objects[release.PREFIX+"latest.json"][0])["schema"], 2)
 
     def test_accepted_release_conflict_or_downgrade_blocks_writes(self):
         for case in ("newer", "wrong-commit", "changed-metadata"):
