@@ -23,9 +23,13 @@ unpublished candidate inventory; upload only those files and checksums for
 one day. Unexpected content, missing dependencies or changed bytes fail closed.
 
 This is not a new official delivery target. The current public manifest and
-protected publication pipeline remain unchanged. Actual Fedora/openSUSE
-install, upgrade and removal tests and compatible runtime/GLIBC availability
-are separate acceptance gates. Revert the candidate-only implementation and
+protected publication pipeline remain unchanged. The hosted development
+candidate job checks native install, loader/symbol dependencies, same-version
+reinstall and removal in pinned Fedora 45 and openSUSE Tumbleweed containers.
+Only the verified unsigned local candidate is exempt from a local signature
+check; repository signature checks remain enabled. A failed distro transaction
+blocks acceptance but retains already verified candidate files for one day.
+Graphical launch and a real previous-version upgrade remain separate gates. Revert the candidate-only implementation and
 its contract independently; existing DEB/AppImage and APT delivery are retained.
 
 ## Signed Linux repository
