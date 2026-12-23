@@ -48,6 +48,8 @@ class LinuxArchiveContract(unittest.TestCase):
                 continue
             target.write_bytes(payload)
             target.chmod(mode)
+        for directory in [package_dir, *(p for p in package_dir.rglob("*") if p.is_dir())]:
+            directory.chmod(0o755)
         subprocess.run(["dpkg-deb", "--build", "--root-owner-group", str(package_dir), str(self.deb)],
                        check=True, capture_output=True)
         self.side.write_text(f"{hashlib.sha256(self.deb.read_bytes()).hexdigest()}  {self.deb.name}\n")

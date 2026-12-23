@@ -17,6 +17,7 @@ VERSION = "1.0.0"
 PREFIX = f"CFVigil-{VERSION}-linux-x64"
 FILES = {name: name.encode() for name in PAYLOAD}
 LICENSE = b"License fixture"
+README = b"readme"
 NOTICE = b"Notice fixture"
 EXPECTED = {name: (data, PAYLOAD[name]) for name, data in FILES.items()} | {subject.LICENSE_PATH: (LICENSE, 0o644), subject.NOTICE_PATH: (NOTICE, 0o644)}
 
@@ -79,7 +80,7 @@ class RpmArchiveInputContract(unittest.TestCase):
         self.addCleanup(self.temp.cleanup)
         self.path = Path(self.temp.name) / f"{PREFIX}.tar.gz"
         self.entries = {name: (data, PAYLOAD[name]) for name, data in FILES.items()} | {
-            "LICENSE": (LICENSE, 0o644), "NOTICE": (NOTICE, 0o644), "run-cfvigil": (LAUNCHER, 0o755), "README.txt": (b"readme", 0o644)}
+            "LICENSE": (LICENSE, 0o644), "NOTICE": (NOTICE, 0o644), "run-cfvigil": (LAUNCHER, 0o755), "README.txt": (README, 0o644)}
 
     def archive(self, entries, *, root=PREFIX, link=False):
         with tarfile.open(self.path, "w:gz") as tar:
@@ -96,30 +97,30 @@ class RpmArchiveInputContract(unittest.TestCase):
 
     def test_verified_exact_archive(self):
         self.archive(self.entries)
-        self.assertEqual(subject.verify_archive(self.path, VERSION, FILES, LICENSE, NOTICE), hashlib.sha256(self.path.read_bytes()).hexdigest())
+        self.assertEqual(subject.verify_archive(self.path, VERSION, FILES, LICENSE, NOTICE, README), hashlib.sha256(self.path.read_bytes()).hexdigest())
 
     def test_wrong_archive_checksum(self):
         self.archive(self.entries)
         self.path.with_name(self.path.name + ".sha256").write_text("invalid")
         with self.assertRaises(ValueError):
-            subject.verify_archive(self.path, VERSION, FILES, LICENSE, NOTICE)
+            subject.verify_archive(self.path, VERSION, FILES, LICENSE, NOTICE, README)
 
     def test_wrong_payload_or_extra_file(self):
-        for entries in (self.entries | {"usr/bin/cfvigil": (b"modified", 0o755)},
+        for entries in (self.entries | {"README.txt": (b"modified", 0o644)}, self.entries | {"usr/bin/cfvigil": (b"modified", 0o755)},
                         self.entries | {"usr/bin/cfvigil": (FILES["usr/bin/cfvigil"], 0o644)},
                         self.entries | {"../outside": (b"bad", 0o644)},
                         {k: v for k, v in self.entries.items() if k != "LICENSE"}):
             with self.subTest(entries=entries.keys()):
                 self.archive(entries)
                 with self.assertRaises(ValueError):
-                    subject.verify_archive(self.path, VERSION, FILES, LICENSE, NOTICE)
+                    subject.verify_archive(self.path, VERSION, FILES, LICENSE, NOTICE, README)
 
     def test_wrong_root_or_link_rejected(self):
         for options in ({"root": "wrong"}, {"link": True}):
             with self.subTest(options=options):
                 self.archive(self.entries, **options)
                 with self.assertRaises(ValueError):
-                    subject.verify_archive(self.path, VERSION, FILES, LICENSE, NOTICE)
+                    subject.verify_archive(self.path, VERSION, FILES, LICENSE, NOTICE, README)
 
 
 class RpmWorkflowContract(unittest.TestCase):

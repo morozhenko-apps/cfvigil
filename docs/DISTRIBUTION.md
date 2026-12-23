@@ -17,7 +17,8 @@ private GStreamer asset plugin, Apache LICENSE and NOTICE, and a rootless
 launcher that exposes the private plugin directory. The RPM uses the canonical `cf-vigil`
 package identity, keeps exact application bytes and automatic versioned ELF
 requirements, and installs the license and notice without package scriptlets.
-Validate the exact payload and metadata and add all four descriptors to the
+Use the shared offline package conformance reader and fixtures. Verify the
+exact payload, including README and notice bytes, and add all four descriptors to the
 unpublished candidate inventory; upload only those files and checksums for
 one day. Unexpected content, missing dependencies or changed bytes fail closed.
 

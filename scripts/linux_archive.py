@@ -12,6 +12,8 @@ import subprocess
 import tarfile
 import tempfile
 
+from linux_package_conformance import read_deb_payload, verify_tauri_payload
+
 SEMVER = re.compile(r"(?:0|[1-9][0-9]*)\.(?:0|[1-9][0-9]*)\.(?:0|[1-9][0-9]*)\Z")
 
 def digest(path: Path) -> str:
@@ -25,7 +27,6 @@ PAYLOAD = {
     "usr/share/applications/CFVigil.desktop": 0o644,
     "usr/share/icons/hicolor/256x256/apps/cfvigil.png": 0o644,
 }
-DIRECTORIES = {str(parent) for name in PAYLOAD for parent in Path(name).parents if str(parent) != "."}
 MAX_DEB_BYTES = 350 * 1024 * 1024
 MAX_PAYLOAD_BYTES = 350 * 1024 * 1024
 REQUIRED_DEPS = ("libgtk-layer-shell0", "libayatana-appindicator3-1", "libwebkit2gtk-4.1-0", "libgtk-3-0")
@@ -61,60 +62,19 @@ def verify_input(deb: Path, version: str) -> tuple[str, str]:
 
 
 def read_payload(deb: Path) -> dict[str, bytes]:
-    files: dict[str, bytes] = {}
-    seen: set[str] = set()
-    total = 0
-    # Do not extract untrusted paths or execute any package content.
-    with subprocess.Popen(["dpkg-deb", "--fsys-tarfile", str(deb)], stdout=subprocess.PIPE,
-                          stderr=subprocess.DEVNULL) as process:
-        try:
-            assert process.stdout is not None
-            with tarfile.open(fileobj=process.stdout, mode="r|") as archive:
-                for member in archive:
-                    name = member.name.removeprefix("./").rstrip("/")
-                    if name in seen or len(seen) > 64:
-                        raise ValueError("Duplicate or excessive DEB members")
-                    seen.add(name)
-                    if member.isdir() and name in DIRECTORIES | {".", ""} and member.size == 0:
-                        continue
-                    if (name not in PAYLOAD or not member.isfile() or member.mode & 0o7000
-                            or member.size <= 0 or member.size > MAX_PAYLOAD_BYTES - total):
-                        raise ValueError("Unsafe or unexpected DEB payload member (path, type, mode or size)")
-                    if bool(member.mode & 0o111) != bool(PAYLOAD[name] & 0o111):
-                        raise ValueError("Unexpected executable mode")
-                    stream = archive.extractfile(member)
-                    if stream is None:
-                        raise ValueError("Missing payload bytes")
-                    with stream:
-                        data = stream.read(member.size + 1)
-                    if len(data) != member.size:
-                        raise ValueError("Truncated DEB payload")
-                    total += len(data)
-                    files[name] = data
-            # Drain the bounded archive output after end-of-archive framing.
-            if process.stdout.read(10241).strip(b"\0") or process.stdout.read(1):
-                raise ValueError("Unexpected trailing DEB data")
-        except BaseException:
-            process.kill()
-            raise
-        if process.wait() != 0:
-            raise ValueError("DEB extraction failed")
-    if files.keys() != PAYLOAD.keys():
-        raise ValueError("Incomplete DEB payload")
-    for name in ("usr/bin/cfvigil", PLUGIN_PATH):
-        data = files[name]
-        if len(data) < 64 or data[:6] != b"\x7fELF\x02\x01" or data[18:20] != b"\x3e\x00":
-            raise ValueError("Non-amd64 ELF payload")
-    if files[PLUGIN_PATH][16:18] != b"\x03\x00":
-        raise ValueError("Tauri asset plugin is not an ELF shared object")
-    desktop = files["usr/share/applications/CFVigil.desktop"].decode("utf-8").splitlines()
-    if [line for line in desktop if line.startswith("Name=")] != ["Name=CFVigil"] or [line for line in desktop if line.startswith("Icon=")] != ["Icon=cfvigil"] or [line for line in desktop if line.startswith("Exec=")] not in (
-        ["Exec=cfvigil"], ["Exec=/usr/bin/cfvigil"]
-    ):
-        raise ValueError("Unexpected desktop launcher")
-    if not files["usr/share/icons/hicolor/256x256/apps/cfvigil.png"].startswith(b"\x89PNG\r\n\x1a\n"):
-        raise ValueError("Invalid icon payload")
+    files = read_deb_payload(deb, PAYLOAD, MAX_PAYLOAD_BYTES)
+    verify_tauri_payload(files, executable="usr/bin/cfvigil", plugin="usr/lib/CFVigil/gstreamer-1.0/libgsttauriasset.so",
+                         desktop="usr/share/applications/CFVigil.desktop", icon="usr/share/icons/hicolor/256x256/apps/cfvigil.png",
+                         product="CFVigil", binary="cfvigil")
     return files
+
+
+def archive_readme(version: str, deps: str) -> bytes:
+    return (f"CFVigil {version} Linux amd64 archive\n\n"
+              f"Requires compatible system runtime libraries: {deps}.\n"
+              "Extract and run ./run-cfvigil from the archive directory. Close any existing instance first.\n"
+              "No system package is installed. The usr tree supports downstream package recipes.\n"
+              "User settings are shared with the installed application; removal of this archive does not remove them.\n").encode("utf-8")
 
 
 def build(deb: Path, version: str, output: Path, license_file: Path) -> Path:
@@ -132,11 +92,7 @@ def build(deb: Path, version: str, output: Path, license_file: Path) -> Path:
     license_bytes = license_file.read_bytes()
     if not 0 < len(license_bytes) <= 64 * 1024:
         raise ValueError("Invalid license")
-    readme = (f"CFVigil {version} Linux amd64 archive\n\n"
-              f"Requires compatible system runtime libraries: {deps}.\n"
-              "Extract and run ./run-cfvigil from the archive directory. Close any existing instance first.\n"
-              "No system package is installed. The usr tree supports downstream package recipes.\n"
-              "User settings are shared with the installed application; removal of this archive does not remove them.\n").encode("utf-8")
+    readme = archive_readme(version, deps)
     notice_bytes = license_file.with_name("NOTICE").read_bytes()
     if not 0 < len(notice_bytes) <= 64 * 1024:
         raise ValueError("Invalid notice")
