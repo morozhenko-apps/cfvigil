@@ -197,7 +197,11 @@ fn load_token() -> Result<String, String> {
 /// Check keyring presence without exposing a token string to the WebView.
 /// Keep a locked or inaccessible vault distinct from an empty vault.
 #[tauri::command]
-async fn get_token_status() -> Result<bool, String> {
+async fn get_token_status(state: State<'_, AppState>) -> Result<bool, String> {
+    let _credential_guard = state.refresh_lock.lock().await;
+    if state.config.lock().unwrap().account_id.is_empty() {
+        return Ok(false);
+    }
     tauri::async_runtime::spawn_blocking(|| {
         let entry = token_entry()?;
         match entry.get_password() {
@@ -313,7 +317,8 @@ fn superseded_revision(revision: &AtomicU64, captured: u64) -> bool {
 #[derive(PartialEq, Eq)]
 enum CredentialAction {
     None,
-    VerifyExisting,
+    Disconnect,
+    RequireNewToken,
     Replace(String),
 }
 
@@ -321,25 +326,109 @@ fn credential_action(previous: &Config, account_id: &str, token: Option<String>)
     -> CredentialAction {
     match token {
         Some(value) => CredentialAction::Replace(value),
-        None if !account_id.is_empty() && previous.account_id != account_id =>
-            CredentialAction::VerifyExisting,
+        None if account_id.is_empty() && !previous.account_id.is_empty() => CredentialAction::Disconnect,
+        None if !account_id.is_empty() && previous.account_id != account_id => CredentialAction::RequireNewToken,
         None => CredentialAction::None,
     }
 }
 
-// Native operation is injected only at its I/O boundary. On an error the
-// caller aborts BEFORE writing account JSON, changing language, modifying
-// autostart or waking Cloudflare, and no token is returned to the WebView.
-fn perform_credential_action(
+// One durable disconnection barrier precedes every credential replacement.
+// A failure to save the barrier cannot be mistaken for a successful logout;
+// after it succeeds there is no path that restores the previous connection.
+fn commit_credential_transition(
     action: CredentialAction,
-    verify: impl FnOnce() -> Result<(), String>,
+    previous: &Config,
+    next: &Config,
+    mut persist: impl FnMut(&Config) -> Result<(), String>,
+    mut publish: impl FnMut(&Config),
+    mut erase: impl FnMut() -> Result<(), String>,
+    prepare: impl FnOnce(&Config) -> Result<(), String>,
     write: impl FnOnce(&str) -> Result<(), String>,
 ) -> Result<(), String> {
-    match action {
-        CredentialAction::None => Ok(()),
-        CredentialAction::VerifyExisting => verify(),
-        CredentialAction::Replace(secret) => write(&secret),
+    if matches!(action, CredentialAction::None) { return Ok(()); }
+    let disconnected = Config {
+        account_id: String::new(),
+        refresh_seconds: if next.account_id.is_empty() { next.refresh_seconds } else { previous.refresh_seconds },
+    };
+    if let Err(error) = persist(&disconnected) {
+        // Storage failure cannot leave a previous session usable in this
+        // process. Without a persisted barrier, try to erase the credential
+        // and report the failure; never install a new token.
+        publish(&disconnected);
+        let _ = erase();
+        return Err(error);
     }
+    publish(&disconnected);
+    erase()?;
+    match action {
+        CredentialAction::Disconnect => Ok(()),
+        CredentialAction::RequireNewToken => Err(msg::ERROR_NEW_TOKEN_REQUIRED.into()),
+        CredentialAction::Replace(secret) => {
+            prepare(next)?;
+            if let Err(error) = write(&secret) {
+                // A failed native write may have partially stored the replacement.
+                // Keep the durable disconnected state regardless of cleanup outcome.
+                let _ = erase();
+                return Err(error);
+            }
+            if let Err(error) = persist(next) {
+                let _ = erase();
+                return Err(error);
+            }
+            publish(next);
+            Ok(())
+        }
+        CredentialAction::None => unreachable!(),
+    }
+}
+
+fn erase_token() -> Result<(), String> {
+    match token_entry()?.delete_credential() {
+        Ok(()) | Err(keyring::Error::NoEntry) => Ok(()),
+        Err(_) => Err(msg::ERROR_TOKEN_DELETE.into()),
+    }
+}
+
+fn account_history_filename(account_id: &str) -> Option<String> {
+    if account_id.len() == 32 && account_id.bytes().all(|ch| ch.is_ascii_hexdigit()) {
+        Some(format!("events.{}.json", account_id.to_ascii_lowercase()))
+    } else {
+        None
+    }
+}
+
+fn load_account_history(app: &AppHandle, account_id: &str, migrate_legacy: bool) -> Result<storage::Loaded<Vec<HistoryEvent>>, String> {
+    let Some(filename) = account_history_filename(account_id) else {
+        return Ok(storage::Loaded { value: Vec::new(), quarantined: false });
+    };
+    let scoped = data_path(app, &filename)?;
+    if migrate_legacy && matches!(fs::symlink_metadata(&scoped), Err(ref error) if error.kind() == std::io::ErrorKind::NotFound) {
+        let legacy = data_path(app, "events.json")?;
+        let loaded = storage::read_or_default::<Vec<HistoryEvent>>(&legacy, storage::MAX_JSON_BYTES)?;
+        if loaded.quarantined { return Ok(loaded); }
+        if legacy.is_file() {
+            // The initially configured account owns the legacy record. Move rather
+            // than copy it; subsequent logins never import unscoped history.
+            fs::rename(&legacy, &scoped).map_err(|_| msg::STORAGE_PERSIST)?;
+        }
+    }
+    storage::read_or_default(&scoped, storage::MAX_JSON_BYTES)
+}
+
+fn publish_connection(app: &AppHandle, state: &AppState, config: &Config, history: Vec<HistoryEvent>) {
+    state.config_revision.fetch_add(1, Ordering::AcqRel);
+    state.ready.store(false, Ordering::Release);
+    state.pending.store(!config.account_id.is_empty(), Ordering::Release);
+    state.provider_warnings.lock().unwrap().clear();
+    state.resources.lock().unwrap().clear();
+    state.last_notified.lock().unwrap().clear();
+    *state.journal.lock().unwrap() = IncidentJournal::empty(&config.account_id);
+    *state.pending_incident.lock().unwrap() = None;
+    *state.history.lock().unwrap() = history;
+    *state.config.lock().unwrap() = config.clone();
+    publish_snapshot(app, state);
+    let _ = app.emit("cfvigil-history-changed", ());
+    state.poll_refresh.send_modify(|revision| *revision = revision.wrapping_add(1));
 }
 
 // No start-at-login entry is installed unless the user explicitly opts in.
@@ -387,6 +476,7 @@ fn acknowledge_incident(state: State<'_, AppState>) {
 
 #[tauri::command]
 fn get_history(state: State<'_, AppState>) -> Vec<HistoryEvent> {
+    if state.config.lock().unwrap().account_id.is_empty() { return Vec::new(); }
     state.history.lock().unwrap().clone()
 }
 
@@ -436,62 +526,52 @@ async fn save_settings(
     // Serialize credentials, settings and network reads: no request may use
     // an old account ID with a newly replaced OS-keyring token.
     let _refresh_guard = state.refresh_lock.lock().await;
-    let token_replaced = token.is_some();
     let previous = state.config.lock().unwrap().clone();
-    // Fail credentials before writing JSON, refreshing the provider, or
-    // committing a locale. A pure locale edit never touches OS keyring.
-    let credential_op = credential_action(&previous, &account_id, token);
-    if !matches!(credential_op, CredentialAction::None) {
+    let action = credential_action(&previous, &account_id, token);
+    let next = Config { account_id: account_id.to_ascii_lowercase(), refresh_seconds };
+    if matches!(action, CredentialAction::None) {
+        if needs_refresh(&previous, &next, false) {
+            write_json(&app, "settings.json", &next)?;
+            *state.config.lock().unwrap() = next.clone();
+            state.config_revision.fetch_add(1, Ordering::AcqRel);
+            state.pending.store(!next.account_id.is_empty(), Ordering::Release);
+            state.provider_warnings.lock().unwrap().clear();
+            invalidate_resources(&state, msg::DATA_PENDING);
+            *state.pending_incident.lock().unwrap() = None;
+            publish_snapshot(&app, &state);
+            state.poll_refresh.send_modify(|revision| *revision = revision.wrapping_add(1));
+        }
+    } else {
+        // Keep all native credential-store calls off the async runtime. The
+        // credential lock remains held until the two-stage operation finishes.
+        let handle = app.clone();
         tauri::async_runtime::spawn_blocking(move || {
-            perform_credential_action(
-                credential_op,
-                || load_token().map(|_| ()),
-                |secret| token_entry()?.set_password(secret)
-                    .map_err(|_| msg::ERROR_TOKEN_WRITE.to_string()),
+            let state = handle.state::<AppState>();
+            let prepared_history = std::cell::RefCell::new(Vec::new());
+            commit_credential_transition(action, &previous, &next,
+                |config| write_json(&handle, "settings.json", config),
+                |config| {
+                    let events = if config.account_id.is_empty() { Vec::new() }
+                        else { std::mem::take(&mut *prepared_history.borrow_mut()) };
+                    publish_connection(&handle, &state, config, events);
+                },
+                erase_token,
+                |config| {
+                    let mut history = load_account_history(&handle, &config.account_id, false)?.value;
+                    history.truncate(500);
+                    normalize_history(&mut history);
+                    let filename = account_history_filename(&config.account_id).ok_or(msg::ERROR_ACCOUNT_ID)?;
+                    // Establish account ownership before committing the new configuration.
+                    write_json(&handle, &filename, &history)?;
+                    *prepared_history.borrow_mut() = history;
+                    write_json(&handle, "resource-catalog.json", &ResourceCatalogCache {
+                        account_id: config.account_id.clone(), resources: Vec::new(),
+                    })?;
+                    write_json(&handle, "incident-state.json", &IncidentJournal::empty(&config.account_id))
+                },
+                |secret| token_entry()?.set_password(secret).map_err(|_| msg::ERROR_TOKEN_WRITE.into()),
             )
         }).await.map_err(|_| msg::ERROR_CREDENTIAL_SERVICE)??;
-    }
-    let next = Config { account_id, refresh_seconds };
-    let should_refresh = needs_refresh(&previous, &next, token_replaced);
-    if previous.account_id != next.account_id ||
-        previous.refresh_seconds != next.refresh_seconds {
-        write_json(&app, "settings.json", &next)?;
-        *state.config.lock().unwrap() = next.clone();
-    }
-    if should_refresh {
-        if previous.account_id != next.account_id {
-            // A previous account's resource names must not survive a switch.
-            let empty_catalog = ResourceCatalogCache {
-                account_id: next.account_id.clone(), resources: Vec::new(),
-            };
-            if let Err(error) = write_json(&app, "resource-catalog.json", &empty_catalog) {
-                eprintln!("CFVigil: could not reset resource catalog: {error}");
-            }
-        }
-        // Invalidate any in-flight Cloudflare response before it can publish
-        // rows from a previous account or previous secret after this save.
-        state.config_revision.fetch_add(1, Ordering::AcqRel);
-        state.ready.store(false, Ordering::Release);
-        state.pending.store(!next.account_id.is_empty(), Ordering::Release);
-        state.provider_warnings.lock().unwrap().clear();
-        if previous.account_id != next.account_id {
-            // Never reuse incidents or identities from another account.
-            state.resources.lock().unwrap().clear();
-            state.last_notified.lock().unwrap().clear();
-            let journal = IncidentJournal::empty(&next.account_id);
-            *state.journal.lock().unwrap() = journal.clone();
-            if write_json(&app, "incident-state.json", &journal).is_err() {
-                eprintln!("CFVigil: could not reset the incident journal");
-            }
-        } else {
-            invalidate_resources(&state, msg::DATA_PENDING);
-        }
-        *state.pending_incident.lock().unwrap() = None;
-        publish_snapshot(&app, &state);
-        // One refresh per substantive credentials/polling change.
-        state.poll_refresh.send_modify(|revision| {
-            *revision = revision.wrapping_add(1);
-        });
     }
     // Settings may have saved even when the OS prevents autostart updates.
     // Report the partial outcome instead of silently claiming success.
@@ -713,6 +793,7 @@ fn open_resource(state: State<'_, AppState>, key: String) -> Result<(), String> 
 
 #[tauri::command]
 fn open_history_event(state: State<'_, AppState>, id: String) -> Result<(), String> {
+    if state.config.lock().unwrap().account_id.is_empty() { return Err(msg::ERROR_HISTORY_NOT_FOUND.into()); }
     // The URL belongs to the selected historical event, not the current
     // resource (which may now point at a different deployment).
     let url = {
@@ -1024,7 +1105,7 @@ async fn refresh_once(app: AppHandle, budget: &ApiBudget, progress: &mut PollPro
         let mut history = state.history.lock().unwrap();
         history.splice(0..0, events);
         history.truncate(500);
-        if write_json(&app, "events.json", &*history).is_err() {
+        if account_history_filename(&config.account_id).is_some_and(|filename| write_json(&app, &filename, &*history).is_err()) {
             eprintln!("CFVigil: could not persist event history");
         }
         let _ = app.emit("cfvigil-history-changed", ());
@@ -1179,7 +1260,7 @@ fn main() {
                 .map_err(std::io::Error::other)?;
             let stored = read_json::<IncidentJournal>(&handle, "incident-state.json")
                 .map_err(std::io::Error::other)?;
-            let history = read_json::<Vec<HistoryEvent>>(&handle, "events.json")
+            let history = load_account_history(&handle, &settings.value.account_id, true)
                 .map_err(std::io::Error::other)?;
             let catalog = read_json::<ResourceCatalogCache>(&handle, "resource-catalog.json")
                 .map_err(std::io::Error::other)?;
@@ -1499,15 +1580,15 @@ mod settings_effect_tests {
     }
 
     #[test]
-    fn changing_account_without_new_token_requires_existing_keyring_check_first() {
+    fn changing_account_without_new_token_requires_explicit_new_secret() {
         let old = prior();
         assert!(matches!(
             credential_action(&old, &"b".repeat(32), None),
-            CredentialAction::VerifyExisting
+            CredentialAction::RequireNewToken
         ));
         assert!(matches!(
             credential_action(&old, "", None),
-            CredentialAction::None
+            CredentialAction::Disconnect
         ));
         assert!(needs_refresh(&old, &Config {
             account_id: "b".repeat(32), refresh_seconds: old.refresh_seconds
@@ -1607,71 +1688,104 @@ mod settings_effect_tests {
         assert!(token_replaced);
     }
     #[test]
-    fn keyring_none_requires_no_native_read_or_write_even_if_vault_locked() {
-        let reads=Cell::new(0u32);
-        let writes=Cell::new(0u32);
-        let result=perform_credential_action(
-            CredentialAction::None,
-            || { reads.set(reads.get()+1); Err("locked".into()) },
-            |_| { writes.set(writes.get()+1); Err("denied".into()) }
-        );
-        assert!(result.is_ok());
-        assert_eq!(reads.get(),0);
-        assert_eq!(writes.get(),0);
-    }
-
-    #[test]
-    fn foreign_account_verification_denied_aborts_before_any_secret_replacement() {
-        let reads=Cell::new(0u32);
-        let writes=Cell::new(0u32);
-        let result=perform_credential_action(
-            credential_action(&prior(),&"b".repeat(32),None),
-            || {
-                reads.set(reads.get()+1);
-                Err(msg::ERROR_TOKEN_LOCKED.into())
-            },
-            |_| { writes.set(writes.get()+1); Ok(()) }
-        );
-        assert_eq!(result,Err(msg::ERROR_TOKEN_LOCKED.into()));
-        assert_eq!(reads.get(),1);
-        assert_eq!(writes.get(),0);
-    }
-
-    #[test]
-    fn new_token_write_denied_aborts_without_falling_back_to_old_credentials() {
-        let reads=Cell::new(0u32);
-        let writes=Cell::new(0u32);
-        let expected="explicit-secret-for-keyring";
-        let result=perform_credential_action(
-            credential_action(&prior(),&prior().account_id,Some(expected.into())),
-            || { reads.set(reads.get()+1); Ok(()) },
-            |secret| {
-                writes.set(writes.get()+1);
-                assert_eq!(secret,expected);
-                Err(msg::ERROR_TOKEN_WRITE.into())
+    fn connection_transition_never_restores_previous_account_after_initial_barrier() {
+        use std::cell::RefCell;
+        for failure in ["none", "barrier", "barrier-and-erase", "erase", "prepare", "write", "commit"] {
+            let previous = prior();
+            let next = Config { account_id: "b".repeat(32), refresh_seconds: 300 };
+            let persisted = RefCell::new(previous.account_id.clone());
+            let active = RefCell::new(previous.account_id.clone());
+            let secret = RefCell::new(Some("previous-synthetic"));
+            let trace = RefCell::new(Vec::new());
+            let result = commit_credential_transition(
+                CredentialAction::Replace("new-synthetic".into()), &previous, &next,
+                |config| {
+                    let step = if config.account_id.is_empty() { "barrier" } else { "commit" };
+                    trace.borrow_mut().push(step);
+                    if failure == step || (step == "barrier" && failure == "barrier-and-erase") { return Err(step.into()); }
+                    *persisted.borrow_mut() = config.account_id.clone();
+                    Ok(())
+                },
+                |config| {
+                    trace.borrow_mut().push(if config.account_id.is_empty() { "disconnect" } else { "connect" });
+                    *active.borrow_mut() = config.account_id.clone();
+                },
+                || {
+                    trace.borrow_mut().push("erase");
+                    if failure == "erase" || failure == "barrier-and-erase" { return Err("erase".into()); }
+                    *secret.borrow_mut() = None;
+                    Ok(())
+                },
+                |_| {
+                    trace.borrow_mut().push("prepare");
+                    if failure == "prepare" { return Err("prepare".into()); }
+                    Ok(())
+                },
+                |value| {
+                    trace.borrow_mut().push("write");
+                    assert_eq!(value,"new-synthetic");
+                    // Simulate even a partially successful native write.
+                    *secret.borrow_mut() = Some("new-synthetic");
+                    if failure == "write" { return Err("write".into()); }
+                    Ok(())
+                },
+            );
+            if failure == "none" {
+                assert!(result.is_ok());
+                assert_eq!(&*persisted.borrow(), &next.account_id);
+                assert_eq!(&*active.borrow(), &next.account_id);
+                assert_eq!(*secret.borrow(), Some("new-synthetic"));
+                assert_eq!(&*trace.borrow(), &["barrier","disconnect","erase","prepare","write","commit","connect"]);
+            } else if failure.starts_with("barrier") {
+                assert!(result.is_err());
+                assert_eq!(&*persisted.borrow(), &previous.account_id);
+                assert!(active.borrow().is_empty());
+                assert_eq!(&*trace.borrow(), &["barrier","disconnect","erase"]);
+                assert_eq!(*secret.borrow(), if failure == "barrier" { None } else { Some("previous-synthetic") });
+            } else {
+                assert!(result.is_err());
+                assert!(persisted.borrow().is_empty(),"{failure}");
+                assert!(active.borrow().is_empty(),"{failure}");
+                assert!(!trace.borrow().contains(&"connect"));
+                if failure != "erase" { assert_eq!(*secret.borrow(), None, "{failure}"); }
             }
-        );
-        assert_eq!(result,Err(msg::ERROR_TOKEN_WRITE.into()));
-        assert_eq!(reads.get(),0);
-        assert_eq!(writes.get(),1);
+        }
     }
 
     #[test]
-    fn successful_explicit_token_write_uses_only_the_provided_secret() {
-        let reads=Cell::new(0u32);
-        let writes=Cell::new(0u32);
-        let result=perform_credential_action(
-            CredentialAction::Replace("verified-test-secret".into()),
-            || { reads.set(reads.get()+1); Err("unexpected read".into()) },
-            |secret| {
-                writes.set(writes.get()+1);
-                assert_eq!(secret,"verified-test-secret");
-                Ok(())
-            }
-        );
-        assert_eq!(result,Ok(()));
-        assert_eq!(reads.get(),0);
-        assert_eq!(writes.get(),1);
+    fn explicit_disconnect_and_missing_replacement_token_never_reuse_existing_credentials() {
+        use std::cell::RefCell;
+        for (next_id, action, expected_ok) in [
+            (String::new(), CredentialAction::Disconnect, true),
+            ("b".repeat(32), CredentialAction::RequireNewToken, false),
+        ] {
+            let previous = prior();
+            let next = Config { account_id: next_id, refresh_seconds: 180 };
+            let steps = RefCell::new(Vec::new());
+            let result = commit_credential_transition(action, &previous, &next,
+                |config| { assert!(config.account_id.is_empty()); steps.borrow_mut().push("persist-empty"); Ok(()) },
+                |config| { assert!(config.account_id.is_empty()); steps.borrow_mut().push("disconnect"); },
+                || { steps.borrow_mut().push("erase"); Ok(()) },
+                |_| panic!("unauthorized prepare"), |_| panic!("unauthorized secret write"));
+            assert_eq!(result.is_ok(), expected_ok);
+            assert_eq!(&*steps.borrow(), &["persist-empty","disconnect","erase"]);
+        }
+    }
+
+    #[test]
+    fn unchanged_connection_never_touches_keyring_or_persistence() {
+        let config = prior();
+        assert_eq!(commit_credential_transition(CredentialAction::None, &config, &config,
+            |_| panic!("persist"), |_| panic!("publish"), || panic!("erase"), |_| panic!("prepare"), |_| panic!("write")), Ok(()));
+    }
+
+    #[test]
+    fn history_paths_are_bound_to_valid_canonical_account_identity() {
+        assert_eq!(account_history_filename(&"A".repeat(32)), Some(format!("events.{}.json", "a".repeat(32))));
+        assert_ne!(account_history_filename(&"a".repeat(32)), account_history_filename(&"b".repeat(32)));
+        for invalid in ["", "../events.json", "not-an-account", "zzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzz"] {
+            assert!(account_history_filename(invalid).is_none());
+        }
     }
 
 }

@@ -34,7 +34,7 @@ test("Settings saves asynchronously with visible progress and masked token state
   const main = read("apps/desktop/src-tauri/src/main.rs");
   const ui = read("apps/desktop/ui/settings.mjs");
   const html = read("apps/desktop/ui/settings.html");
-  assert.match(main, /async fn get_token_status\(\) -> Result<bool, String>/);
+  assert.match(main, /async fn get_token_status\(state: State<\x27_, AppState>\) -> Result<bool, String>/);
   assert.match(main, /config_revision: AtomicU64/);
   assert.match(main, /fn superseded_revision\(revision: &AtomicU64, captured: u64\) -> bool/);
   assert.match(main, /revision\.load\(Ordering::Acquire\) != captured/);
@@ -42,7 +42,7 @@ test("Settings saves asynchronously with visible progress and masked token state
     "both error and successful provider replies must discard a superseded credential revision");
   assert.match(ui, /spinner\.hidden = !busy/);
   assert.match(ui, /if \(saving\) return/);
-  assert.match(ui, /token\.placeholder = present \? "••••••••"/);
+  assert.match(ui, /token\.placeholder = showStored \? "••••••••"/);
   assert.match(ui, /void refreshTokenStatus\(\)/);
   assert.match(html, /id="token-status"/);
   assert.match(html, /id="save-spinner"/);

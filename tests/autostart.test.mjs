@@ -21,7 +21,7 @@ test("launch at login is opt-in, native only, and survives missing OS state", ()
 });
 
 test("autostart-only saves never trigger Cloudflare refreshes", () => {
-  assert.match(main, /let should_refresh = needs_refresh\(&previous, &next, token_replaced\)/);
-  assert.match(main, /if should_refresh \{/);
+  assert.match(main, /if matches!\(action, CredentialAction::None\) \{\s*if needs_refresh\(&previous, &next, false\)/);
+  assert.match(main, /None => CredentialAction::None/);
   assert.match(main, /update_autostart\(&app, autostart\)/);
 });
