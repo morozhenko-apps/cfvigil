@@ -4,7 +4,7 @@ CFVigil is a read-only desktop companion for monitoring Cloudflare Workers and P
 
 ## Interface
 
-The compact tray card contains five cells: successful, deploying, issues, resources, and hide. It has no duplicate application title. The resource list expands upward, with the bottom edge anchored; search appears between the list and card only while expanded. Each row contains a name, relative event age, status lamp and action to open its Cloudflare page. Long lists scroll; empty lists use their natural content height.
+The compact tray card contains five cells: successful, deploying, issues, resources, and hide. It has no duplicate application title. The resource list expands upward, with the bottom edge anchored; search appears between the list and card only while expanded. Each row contains a name, relative event age, status lamp and action to open its Cloudflare page. Long lists scroll; empty lists use their natural content height. Native Wayland geometry accepts the 92-pixel compact state and all measured expanded heights from 142 through 510 pixels, retaining the bottom and right anchors when search or content changes the height.
 
 ## Status
 
