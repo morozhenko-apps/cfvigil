@@ -8,6 +8,8 @@ The compact tray card contains five cells: successful, deploying, issues, resour
 
 ## Status
 
+The [latest Workers Builds endpoint](https://developers.cloudflare.com/api/builds/latest/methods/get/) may return a preview build. Excluding that build does not prove that the serving production deployment is the latest relevant attempt: when production evidence is unavailable, the Worker remains unverified rather than healthy. This avoids extra polling requests and respects the shared API budget.
+
 | Lamp | Meaning |
 | --- | --- |
 | Green | Latest relevant attempt verified successful |
