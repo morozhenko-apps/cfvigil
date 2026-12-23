@@ -194,3 +194,5 @@ Verify exact payload, metadata and checksums; no publication.
 Revalidate the complete Linux candidate with the bundled Tauri asset plugin.
 
 Validate native RPM install, loader, reinstall and removal in isolated Fedora and openSUSE containers.
+
+Validate native DEB clean install, loader verification, same-version reinstall and purge in isolated Ubuntu 24.04; preserve existing native RPM acceptance.
