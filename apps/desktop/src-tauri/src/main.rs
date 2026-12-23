@@ -1,6 +1,8 @@
 #![cfg_attr(all(target_os = "windows", not(debug_assertions)), windows_subsystem = "windows")]
 
 mod cloudflare;
+mod card_height;
+use card_height::{COMPACT_HEIGHT, EXPANDED_HEIGHT, MIN_EXPANDED_HEIGHT};
 mod language;
 mod native_messages;
 use native_messages as msg;
@@ -52,8 +54,6 @@ use tauri::{
 const KEYRING_SERVICE: &str = "com.morozhenko.cfvigil.cloudflare";
 const KEYRING_USER: &str = "cloudflare-api-token-v1";
 const CARD_WIDTH: f64 = 390.0;
-const COMPACT_HEIGHT: f64 = 92.0;
-const EXPANDED_HEIGHT: f64 = 510.0;
 
 fn default_refresh() -> u64 {
     180
@@ -655,7 +655,7 @@ async fn set_card_expanded(app: AppHandle, expanded: bool, height: Option<f64>) 
     let height = if expanded {
         let requested = height.unwrap_or(EXPANDED_HEIGHT);
         if !requested.is_finite() { return Err(msg::ERROR_RESIZE.into()); }
-        requested.clamp(COMPACT_HEIGHT + 50.0, EXPANDED_HEIGHT)
+        requested.clamp(MIN_EXPANDED_HEIGHT, EXPANDED_HEIGHT)
     } else { COMPACT_HEIGHT };
     #[cfg(target_os = "linux")]
     if linux_surface::enabled() {

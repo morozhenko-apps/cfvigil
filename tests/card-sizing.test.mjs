@@ -42,7 +42,12 @@ test("native consumes measured height while preserving an anchored compact fallb
   const app=read("apps/desktop/ui/app.mjs");
   assert.match(main,/set_card_expanded\(app: AppHandle, expanded: bool, height: Option<f64>\)/);
   assert.match(main,/!requested\.is_finite\(\)/);
-  assert.match(main,/requested\.clamp\(COMPACT_HEIGHT \+ 50\.0, EXPANDED_HEIGHT\)/);
+  assert.match(main,/requested\.clamp\(MIN_EXPANDED_HEIGHT, EXPANDED_HEIGHT\)/);
+  const bounds=read("apps/desktop/src-tauri/src/card_height.rs");
+  assert.match(bounds,/MIN_EXPANDED_HEIGHT: f64 = COMPACT_HEIGHT \+ 50\.0/);
+  const wayland=read("apps/desktop/src-tauri/src/linux_surface.rs");
+  assert.match(wayland,/pub fn request_resize[^]*?validate_popup_height\(height\)\?/);
+  assert.match(wayland,/pub async fn resize[^]*?validate_popup_height\(height\)\?/);
   assert.match(main,/windows_card::resize_anchored\(&app, &window, height\)/);
   assert.match(app,/measureExpandedCardHeight\(document\)/);
   assert.match(app,/lastNativeHeight = height/);
