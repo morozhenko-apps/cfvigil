@@ -143,3 +143,10 @@ test("Given disabled autostart toggle and locale-only change When planned Then n
   assert.equal(result.args.autostart,null);
   assert.equal(result.args.token,null);
 });
+
+test("Given explicit disconnect When planned Then native receives empty account and no credential",()=>{
+  const result=submit({accountId:"",token:""});
+  assert.equal(result.changed,true);
+  assert.equal(result.args.accountId,"");
+  assert.equal(result.args.token,null);
+});
