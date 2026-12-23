@@ -760,6 +760,8 @@ struct PollProgress {
     // Last observed deployment before a planned deferral. Kept only in memory
     // and only for catalog rows, so grey slices do not fabricate new events.
     deferred_prior: HashMap<String, Resource>,
+    // Verified deployment observations are independent of the runtime overlay.
+    worker_deployments: HashMap<String, Resource>,
 }
 
 impl PollProgress {
@@ -792,6 +794,46 @@ impl PollProgress {
             self.deferred_prior.remove(&current.key);
         }
         baseline
+    }
+    fn transition_events<'a>(&mut self, previous_row: Option<&Resource>,
+        current: &'a Resource, raw_worker: Option<&'a Resource>, deferred: bool,
+        verified_runtime_clear: bool,
+    ) -> Vec<(&'a Resource, &'static str)> {
+        let old = self.transition_baseline(previous_row, current, deferred);
+        // Only zone-level WAF incidents alert on first observation. Pre-existing
+        // Workers/Pages deployment attempts do not spam at initial launch.
+        let message = match old.as_ref() {
+            // A stale startup roster (or first scheduled deployment detail)
+            // must not fabricate a new deployment event. Runtime evidence
+            // is independent: a new spike after a deferred poll still alerts.
+            Some(old) if old.detail == msg::DATA_STALE && old.attempt_id.is_empty()
+                && !(self.prior_deferred.contains(&current.key)
+                    && current.attempt_id == "runtime-error-spike") => None,
+            Some(old) => incident_policy::describe_transition(
+                old, current, verified_runtime_clear,
+            ),
+            None => incident_policy::initial_security_event(current),
+        };
+        let mut events: Vec<_> = message.into_iter().map(|message| (current, message)).collect();
+        if let Some(raw) = raw_worker.filter(|row| row.kind == "worker"
+            && matches!(row.status.as_str(), "healthy" | "deploying" | "failed")
+            && !row.attempt_id.is_empty() && row.attempt_id != "runtime-error-spike")
+        {
+            let previous_deployment = self.worker_deployments.insert(raw.key.clone(), raw.clone());
+            let runtime_overlaid = current.attempt_id == "runtime-error-spike"
+                || previous_row.is_some_and(|row| row.attempt_id == "runtime-error-spike");
+            if runtime_overlaid {
+                // The runtime row is never evidence of a deployment's previous
+                // status. Compare raw verified observations, silently seeding
+                // first observation as on ordinary startup.
+                if let Some(before) = previous_deployment.as_ref() {
+                    if let Some(deployment_event) = incident_policy::describe_transition(before, raw, false) {
+                        events.push((raw, deployment_event));
+                    }
+                }
+            }
+        }
+        events
     }
 }
 
@@ -845,6 +887,11 @@ async fn refresh_once(app: AppHandle, budget: &ApiBudget, progress: &mut PollPro
         .filter(|resource| resource.kind == "worker")
         .map(|resource| resource.name.clone()).collect();
     let mut resources = discovery.resources;
+    // Capture verified provider rows before analytics can replace their
+    // display state with an independent runtime incident.
+    let raw_workers: HashMap<String, Resource> = resources.iter()
+        .filter(|row| row.kind == "worker")
+        .map(|row| (row.key.clone(), row.clone())).collect();
     preserve_unverified_catalogs(&mut resources, &previous,
         discovery.workers_complete, discovery.pages_complete);
     // Metrics never probe the deployed application. Unavailable analytics
@@ -934,49 +981,39 @@ async fn refresh_once(app: AppHandle, budget: &ApiBudget, progress: &mut PollPro
     let mut events = Vec::new();
     for current in &resources {
         let previous_row = previous.iter().find(|entry| entry.key == current.key);
-        let old = progress.transition_baseline(previous_row, current, deferred.contains(&current.key));
-        // Only zone-level WAF incidents alert on first observation. Pre-existing
-        // Workers/Pages deployment attempts do not spam at initial launch.
-        let message = match old.as_ref() {
-            // A stale startup roster (or first scheduled deployment detail)
-            // must not fabricate a new deployment event. Runtime evidence
-            // is independent: a new spike after a deferred poll still alerts.
-            Some(old) if old.detail == msg::DATA_STALE && old.attempt_id.is_empty()
-                && !(progress.prior_deferred.contains(&current.key)
-                    && current.attempt_id == "runtime-error-spike") => None,
-            Some(old) => incident_policy::describe_transition(
-                old, current, current.kind == "worker" && verified_runtime_clear.contains(&current.name),
-            ),
-            None => incident_policy::initial_security_event(current),
-        };
-        let Some(message) = message else { continue; };
-        if message == msg::EVENT_RUNTIME_RECOVERY {
-            state.last_notified.lock().unwrap().remove(
-                &format!("{}:runtime-spike", current.key)
-            );
-        }
-        let notification = incident_policy::notification_identity(current, message);
-        if let Some(identity) = notification.as_ref() {
-            // Reconnects and transient API errors must not re-alert an
-            // already acknowledged attempt as if it were a new failure.
-            if !state.last_notified.lock().unwrap().insert(identity.clone()) {
-                continue;
+        for (current, message) in progress.transition_events(
+            previous_row, current, raw_workers.get(&current.key), deferred.contains(&current.key),
+            current.kind == "worker" && verified_runtime_clear.contains(&current.name),
+        ) {
+            if message == msg::EVENT_RUNTIME_RECOVERY {
+                state.last_notified.lock().unwrap().remove(
+                    &format!("{}:runtime-spike", current.key)
+                );
             }
-        }
-        events.push(new_history_event(current, message, events.len()));
-        if notification.is_some() {
-            let notice = IncidentNotice {
-                key: current.key.clone(),
-                message: format!("{}: {}", current.name, message),
-            };
-            *state.pending_incident.lock().unwrap() = Some(notice.clone());
-            show_card(&app);
-            let _ = app.emit("cfvigil-incident", &notice);
+            let notification = incident_policy::notification_identity(current, message);
+            if let Some(identity) = notification.as_ref() {
+                // Reconnects and transient API errors must not re-alert an
+                // already acknowledged attempt as if it were a new failure.
+                if !state.last_notified.lock().unwrap().insert(identity.clone()) {
+                    continue;
+                }
+            }
+            events.push(new_history_event(current, message, events.len()));
+            if notification.is_some() {
+                let notice = IncidentNotice {
+                    key: current.key.clone(),
+                    message: format!("{}: {}", current.name, message),
+                };
+                *state.pending_incident.lock().unwrap() = Some(notice.clone());
+                show_card(&app);
+                let _ = app.emit("cfvigil-incident", &notice);
+            }
         }
     }
     progress.prior_deferred = deferred;
     let live_keys: HashSet<&str> = resources.iter().map(|row| row.key.as_str()).collect();
     progress.deferred_prior.retain(|key, _| live_keys.contains(key.as_str()));
+    progress.worker_deployments.retain(|key, _| live_keys.contains(key.as_str()));
     for old in previous.iter().filter(|r| r.kind == "zone" && r.attempt_id == "waf-block-spike") {
         if verified_zones.contains(&old.key) && !resources.iter().any(|r| r.key == old.key) {
                 state.last_notified.lock().unwrap().remove(&format!("{}:waf-spike", old.key));
@@ -1622,6 +1659,58 @@ mod mode_b_partial_state_tests {
     use super::*;
     use std::sync::{Arc, Barrier};
     use std::thread;
+
+    #[test]
+    fn new_build_failure_and_verified_runtime_recovery_both_survive() {
+        let mut progress = PollProgress::default();
+        progress.begin_revision(1);
+        let stable = resource("worker", "synthetic", "healthy", "attempt-a");
+        let spike = resource("worker", "synthetic", "failed", "runtime-error-spike");
+        let failed = resource("worker", "synthetic", "failed", "attempt-b");
+        assert!(progress.transition_events(None, &stable, Some(&stable), false, true).is_empty());
+        assert_eq!(progress.transition_events(Some(&stable), &spike, Some(&stable), false, false)
+            .iter().map(|(_, m)| *m).collect::<Vec<_>>(), vec![msg::EVENT_RUNTIME_SPIKE]);
+        let events = progress.transition_events(Some(&spike), &failed, Some(&failed), false, true);
+        assert_eq!(events.iter().map(|(_, m)| *m).collect::<Vec<_>>(),
+            vec![msg::EVENT_RUNTIME_RECOVERY, msg::EVENT_BUILD_FAILURE]);
+        assert_eq!(incident_policy::notification_identity(events[1].0, events[1].1),
+            Some("worker:synthetic:failed:attempt-b".into()));
+        assert!(progress.transition_events(Some(&failed), &failed, Some(&failed), false, true).is_empty());
+    }
+
+    #[test]
+    fn ongoing_runtime_spike_does_not_hide_or_repeat_verified_deployment_events() {
+        let mut progress = PollProgress::default();
+        progress.begin_revision(1);
+        let stable = resource("worker", "synthetic", "healthy", "attempt-a");
+        let spike = resource("worker", "synthetic", "failed", "runtime-error-spike");
+        let building = resource("worker", "synthetic", "deploying", "attempt-b");
+        let failed = resource("worker", "synthetic", "failed", "attempt-b");
+        let unavailable = resource("worker", "synthetic", "unknown", "");
+        assert!(progress.transition_events(None, &stable, Some(&stable), false, true).is_empty());
+        let appeared = progress.transition_events(Some(&stable), &spike, Some(&building), false, false);
+        assert_eq!(appeared.iter().map(|(_, m)| *m).collect::<Vec<_>>(),
+            vec![msg::EVENT_RUNTIME_SPIKE, msg::EVENT_BUILD_STARTED]);
+        assert!(progress.transition_events(Some(&spike), &spike, Some(&unavailable), true, false).is_empty());
+        let failure = progress.transition_events(Some(&spike), &spike, Some(&failed), false, false);
+        assert_eq!(failure.len(), 1);
+        assert_eq!(failure[0].1, msg::EVENT_BUILD_FAILURE);
+        assert_eq!(incident_policy::notification_identity(failure[0].0, failure[0].1),
+            Some("worker:synthetic:failed:attempt-b".into()));
+        let history = new_history_event(failure[0].0, failure[0].1, 0);
+        assert_eq!(history.category, "incident");
+        assert_eq!(history.url, failed.url);
+        assert!(progress.transition_events(Some(&spike), &spike, Some(&failed), false, false).is_empty());
+        let recovered = progress.transition_events(Some(&spike), &failed, Some(&failed), false, true);
+        assert_eq!(recovered.iter().map(|(_, m)| *m).collect::<Vec<_>>(),
+            vec![msg::EVENT_RUNTIME_RECOVERY]);
+
+        progress.begin_revision(2);
+        // Rehydrated spike cannot establish an unknown old deployment.
+        let first = progress.transition_events(Some(&spike), &failed, Some(&failed), false, true);
+        assert_eq!(first.iter().map(|(_, m)| *m).collect::<Vec<_>>(),
+            vec![msg::EVENT_RUNTIME_RECOVERY]);
+    }
 
     #[test]
     fn planned_deferral_does_not_repeat_existing_deployment_events() {
