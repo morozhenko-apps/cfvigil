@@ -738,3 +738,48 @@ async fn given_latest_worker_build_is_preview_when_production_history_is_not_ava
         assert!(paths.iter().any(|p| p.contains(&format!("external_script_ids={tag},{other_tag}"))));
     }
 }
+
+#[tokio::test]
+async fn given_large_stable_catalog_when_polled_repeatedly_then_details_rotate_and_other_providers_have_budget() {
+    for page_count in [1usize, 128] {
+        let account = "a".repeat(32);
+        let server = Loopback::start(move |path| {
+            if path.ends_with("/workers/scripts") {
+                okay(json!((0..128).map(|i| json!({"id":format!("worker-{i:03}"),"tag":format!("{i:032x}")})).collect::<Vec<_>>()))
+            } else if path.ends_with("/pages/projects") {
+                okay(json!((0..page_count).map(|i| json!({"name":format!("page-{i:03}")})).collect::<Vec<_>>()))
+            } else if path.contains("/builds/builds/latest?") {
+                okay(json!({"builds":{}}))
+            } else if path.contains("/workers/scripts/worker-") && path.ends_with("/deployments?page=1&per_page=1") {
+                okay(json!({"deployments":[{"id":"test-deploy","created_on":"2026-10-26T12:00:00Z"}]}))
+            } else if path.contains("/pages/projects/page-") && path.ends_with("/deployments?env=production") {
+                okay(json!([{"id":"page-deploy","created_on":"2026-10-26T12:00:00Z","latest_stage":{"status":"success"}}]))
+            } else {
+                panic!("unexpected local fixture request: {path}")
+            }
+        });
+        let mut verified = HashSet::new();
+        let mut verified_pages = HashSet::new();
+        let mut cursor = DetailCursor::default();
+        for _ in 0..5 {
+            let start = server.paths().len();
+            let budget = ApiBudget::new();
+            let scan = server.client().discover_rotating(&account, "test-only-token", &budget, &mut cursor).await.unwrap();
+            assert_eq!(scan.resources.len(),128 + page_count);
+            assert!(scan.workers_complete && scan.pages_complete);
+            assert!(!scan.deferred.is_empty());
+            assert!(scan.resources.iter().filter(|r| scan.deferred.contains(&r.key)).all(|r| r.status == "unknown"));
+            verified.extend(scan.resources.iter().filter(|row| row.kind == "worker" && row.status == "healthy").map(|row| row.key.clone()));
+            assert!(scan.resources.iter().any(|row| row.kind == "pages" && row.status == "healthy"));
+            verified_pages.extend(scan.resources.iter().filter(|row| row.kind == "pages" && row.status == "healthy").map(|row| row.key.clone()));
+            // Preserve the actual quota for all sixteen worker analytics chunks,
+            // one zone catalog and the thirty supported WAF zones.
+            assert!(server.paths().len() - start <= 120 - 16 - 31);
+            assert!(!budget.exhausted());
+            for _ in 0..47 { assert!(budget.check().is_ok()); }
+            assert!(!budget.blocked());
+        }
+        assert_eq!(verified.len(),128);
+        assert_eq!(verified_pages.len(),page_count);
+    }
+}

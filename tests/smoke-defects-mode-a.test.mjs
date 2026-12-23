@@ -78,8 +78,11 @@ test("Read-only startup roster restores grey account-scoped resource keys",()=>{
 test("Cloudflare bounded fanout never adds a second poller or read-write mutation",()=>{
   const api=read("apps/desktop/src-tauri/src/cloudflare.rs");
   assert.match(api,/tokio::join!\(\s*self\.list_workers/);
-  assert.match(api,/script_list\.chunks\(4\)/);
-  assert.match(api,/projects\.chunks\(4\)/);
+  // Only the budget-selected Worker and Pages slices fan out, still four at a time.
+  assert.match(api,/script_list\.split_at\(worker_count_selected\)/);
+  assert.match(api,/projects\.split_at\(page_count_selected\)/);
+  assert.equal((api.match(/for group in selected\.chunks\(4\)/g)||[]).length,2);
+  assert.match(api,/detail_counts\(worker_count, page_count, budget\.remaining\(\)\.saturating_sub\(reserved\)\)/);
   assert.match(api,/self\.get\(token/);
   assert.doesNotMatch(api,/\.post\(|\.put\(|\.delete\(/);
   const native=read("apps/desktop/src-tauri/src/main.rs");

@@ -23,7 +23,7 @@ Worker error spikes and zone-level WAF blocking spikes are independent observati
 
 ## Monitoring and local state
 
-Cloudflare requests use one bounded, read-only polling loop and the account permissions granted by the user. Independent provider failures do not erase verified information from other sources or create false success. Rate limits and disconnections preserve unknown states.
+Cloudflare requests use one bounded, read-only polling loop and the account permissions granted by the user. Large catalogs rotate Worker and Pages deployment details within the shared call limit, reserving room for runtime and WAF analytics. Unchecked details remain unverified; restoring the same observed deployment does not create a new event. Independent provider failures do not erase verified information from other sources or create false success. Rate limits and disconnections preserve unknown states.
 
 Settings are transactional: Cancel discards drafts; Apply changes only the selected fields. A newly configured account displays a pending-sync indicator until the initial request finishes or fails. Localized errors, notifications and searchable event history preserve actual provider outcomes. User-controlled language, polling interval and launch-at-login are supported.
 

@@ -24,8 +24,11 @@ test("one scheduler handles both timer and settings wake-ups", () => {
   assert.match(main,/report_sync_failure\(&app, &state, msg::DATA_CREDENTIALS_UNAVAILABLE\)/);
   assert.match(main,/publish_snapshot\(&app, &state\)/);
   assert.ok(main.includes("let catalog_available = discovery.workers_complete || discovery.pages_complete"));
-  assert.ok(main.includes("catalog_available && !budget.exhausted()"));
-  assert.ok(!main.includes("core_complete && !budget.exhausted()"));
+  assert.ok(main.includes("catalog_available && !budget.blocked()"));
+  assert.ok(!main.includes("core_complete && !budget.blocked()"));
+  const quota = readFileSync(new URL("../apps/desktop/src-tauri/src/api_budget.rs",import.meta.url),"utf8");
+  // A planned exact quota is not a denied call; 429 and genuine overrun still back off.
+  assert.match(quota,/pub fn blocked[\s\S]*?self\.limited\.load\(Ordering::Acquire\)[\s\S]*?self\.calls\.load\(Ordering::Acquire\) > MAX_CALLS_PER_POLL/);
 });
 
 test("partial Cloudflare API errors survive snapshot normalization without HTML or secrets", () => {
