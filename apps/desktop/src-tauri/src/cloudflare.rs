@@ -203,11 +203,95 @@ pub struct Cloudflare {
     api_root: String,
 }
 
+/// Account-local, in-memory scan progress. The sorted catalog makes the
+/// rotation independent of provider ordering; no credentials or persisted state.
+#[derive(Default)]
+pub struct DetailCursor {
+    workers: usize,
+    pages: usize,
+}
+
+fn rotate_rows<T>(rows: &mut [T], cursor: &mut usize, selected: usize) {
+    if rows.is_empty() || selected >= rows.len() {
+        *cursor = 0;
+        return;
+    }
+    let start = *cursor % rows.len();
+    rows.rotate_left(start);
+    *cursor = (start + selected) % rows.len();
+}
+
+/// Reserve the downstream analytics and zone budgets before selecting details.
+/// A worker costs one deployment request plus at most one build batch per 20.
+fn detail_counts(workers: usize, pages: usize, mut available: usize) -> (usize, usize) {
+    let (mut w, mut p) = (0, 0);
+    loop {
+        let before = (w, p);
+        let worker_cost = 1 + usize::from(w % 20 == 0);
+        if w < workers && available >= worker_cost {
+            w += 1;
+            available -= worker_cost;
+        }
+        if p < pages && available > 0 {
+            p += 1;
+            available -= 1;
+        }
+        if before == (w, p) { return (w, p); }
+    }
+}
+
+#[cfg(test)]
+mod detail_rotation_tests {
+    use super::*;
+
+    #[test]
+    fn bounded_allocation_is_fair_at_catalog_and_budget_boundaries() {
+        for workers in [0, 1, 19, 20, 21, 128, 256] {
+            for pages in [0, 1, 128, 256] {
+                for available in 0..=120 {
+                    let (w, p) = detail_counts(workers, pages, available);
+                    assert!(w <= workers && p <= pages);
+                    assert!(w + w.div_ceil(20) + p <= available);
+                    if workers > 0 && pages > 0 && available >= 3 {
+                        assert!(w > 0 && p > 0);
+                    }
+                }
+            }
+        }
+        let (w,p) = detail_counts(256,256,6);
+        let mut cursor = DetailCursor::default();
+        let mut workers_seen = HashSet::new();
+        let mut pages_seen = HashSet::new();
+        for _ in 0..256 {
+            let mut workers: Vec<usize> = (0..256).collect();
+            let mut pages: Vec<usize> = (0..256).collect();
+            rotate_rows(&mut workers, &mut cursor.workers, w);
+            rotate_rows(&mut pages, &mut cursor.pages, p);
+            workers_seen.extend(workers[..w].iter().copied());
+            pages_seen.extend(pages[..p].iter().copied());
+        }
+        assert_eq!(workers_seen.len(),256);
+        assert_eq!(pages_seen.len(),256);
+    }
+}
+
+fn deferred_resource(account: &str, name: &str, kind: &str) -> Resource {
+    let url = if kind == "worker" {
+        format!("https://dash.cloudflare.com/{account}/workers/services/view/{name}/production")
+    } else {
+        format!("https://dash.cloudflare.com/{account}/pages/view/{name}")
+    };
+    Resource { key: format!("{kind}:{name}"), name: name.into(), kind: kind.into(),
+        status: "unknown".into(), changed_at: String::new(), attempt_id: String::new(),
+        detail: msg::DATA_STALE.into(), url }
+}
+
 pub struct Discovery {
     pub resources: Vec<Resource>,
     pub complete: bool,
     pub workers_complete: bool,
     pub pages_complete: bool,
+    pub deferred: HashSet<String>,
     /// Sanitized endpoint labels + HTTP status only, never request URLs,
     /// resource names, account IDs, response bodies or credentials.
     pub warnings: Vec<String>,
@@ -348,7 +432,14 @@ impl Cloudflare {
             budget).await)
     }
 
+    #[cfg(test)]
     pub async fn discover(&self, account: &str, token: &str, budget: &ApiBudget) -> Result<Discovery, String> {
+        self.discover_rotating(account, token, budget, &mut DetailCursor::default()).await
+    }
+
+    pub async fn discover_rotating(&self, account: &str, token: &str, budget: &ApiBudget,
+        cursor: &mut DetailCursor,
+    ) -> Result<Discovery, String> {
         let base = format!("/accounts/{account}");
         // The two catalog endpoints are independent: a failing Pages scope
         // must not conceal verified Workers, and vice versa.
@@ -371,21 +462,42 @@ impl Cloudflare {
             warnings.push(scoped_provider_warning("Pages", error, "Cloudflare Pages Read"));
         }
         let mut resources = Vec::new();
+        let mut deferred = HashSet::new();
+        let worker_count = workers.as_ref().map(|rows| rows.iter()
+            .filter(|row| valid_name(str_field(row, "id"))).count()).unwrap_or(0);
+        let page_count = pages.as_ref().map(|rows| rows.iter()
+            .filter(|row| valid_name(str_field(row, "name"))).count()).unwrap_or(0);
+        let reserved = crate::analytics::reserved_poll_calls(worker_count)
+            + crate::security::RESERVED_POLL_CALLS;
+        let (worker_count_selected, page_count_selected) =
+            detail_counts(worker_count, page_count, budget.remaining().saturating_sub(reserved));
 
         if let Ok(workers) = workers {
-            let mut tags = HashSet::<String>::new();
             let mut script_list = Vec::new();
             for script in workers {
                 let name = str_field(&script, "id");
                 if !valid_name(name) { continue; }
                 let tag = str_field(&script, "tag").to_owned();
-                // Cloudflare's immutable external_script_id is 32 hex chars.
-                // Do not interpolate unchecked API values into a URL query.
-                if tag.len() == 32 && tag.bytes().all(|ch| ch.is_ascii_hexdigit()) {
-                    tags.insert(tag.clone());
-                }
                 script_list.push((name.to_owned(), tag, script));
             }
+            if worker_count_selected < script_list.len() {
+                script_list.sort_by(|a, b| a.0.cmp(&b.0));
+            }
+            rotate_rows(&mut script_list, &mut cursor.workers, worker_count_selected);
+            let (selected, waiting) = script_list.split_at(worker_count_selected);
+            if !waiting.is_empty() {
+                complete = false;
+                for (name, _, _) in waiting {
+                    let row = deferred_resource(account, name, "worker");
+                    deferred.insert(row.key.clone());
+                    resources.push(row);
+                }
+            }
+            // Only selected deployments need their latest-build evidence.
+            // Never interpolate unchecked provider values into the query.
+            let tags: HashSet<String> = selected.iter().map(|(_, tag, _)| tag)
+                .filter(|tag| tag.len() == 32 && tag.bytes().all(|ch| ch.is_ascii_hexdigit()))
+                .cloned().collect();
             let mut tags = tags.into_iter().collect::<Vec<_>>();
             tags.sort();
             let mut latest = HashMap::<String, Value>::new();
@@ -417,7 +529,7 @@ impl Cloudflare {
                     }
                 }
             }
-            for group in script_list.chunks(4) {
+            for group in selected.chunks(4) {
                 let (a,b,c,d) = tokio::join!(
                     self.worker_deployment(token, &base, group.first(), budget),
                     self.worker_deployment(token, &base, group.get(1), budget),
@@ -426,12 +538,20 @@ impl Cloudflare {
                 );
                 for ((name, tag, _), active_result) in group.iter()
                     .zip([a,b,c,d].into_iter().flatten()) {
-                    let build = production_worker_build(latest.get(tag).or_else(|| latest.get(name)));
+                    let latest_build = latest.get(tag).or_else(|| latest.get(name));
+                    let build = production_worker_build(latest_build);
+                    // The batched latest-build endpoint includes previews.
+                    // Excluding a preview is NOT evidence that no newer
+                    // production attempt exists. Keep that status unverified.
+                    let preview_excluded = latest_build.is_some() && build.is_none();
                     let active = active_result.as_ref().ok()
                         .and_then(|(result, _)| result.get("deployments"))
                         .and_then(Value::as_array);
                     let deployment_known = active_result.is_ok() && active.is_some();
-                    let builds_known = checked_tags.contains(tag);
+                    let builds_known = checked_tags.contains(tag) && !preview_excluded;
+                    if preview_excluded && !warnings.iter().any(|w| w.starts_with("Workers Builds:")) {
+                        warnings.push("Workers Builds: production attempt unavailable after preview".into());
+                    }
                     if !deployment_known || !builds_known {
                         complete = false;
                         if !deployment_known && !warnings.iter().any(|w| w.starts_with("Worker deployments:")) {
@@ -463,8 +583,22 @@ impl Cloudflare {
             }
         }
 
-        if let Ok(projects) = pages {
-            for group in projects.chunks(4) {
+        if let Ok(mut projects) = pages {
+            projects.retain(|project| valid_name(str_field(project, "name")));
+            if page_count_selected < projects.len() {
+                projects.sort_by(|a,b| str_field(a, "name").cmp(str_field(b, "name")));
+            }
+            rotate_rows(&mut projects, &mut cursor.pages, page_count_selected);
+            let (selected, waiting) = projects.split_at(page_count_selected);
+            if !waiting.is_empty() {
+                complete = false;
+                for project in waiting {
+                    let row = deferred_resource(account, str_field(project, "name"), "pages");
+                    deferred.insert(row.key.clone());
+                    resources.push(row);
+                }
+            }
+            for group in selected.chunks(4) {
                 let (a,b,c,d) = tokio::join!(
                     self.pages_deployment(token, &base, group.first(), budget),
                     self.pages_deployment(token, &base, group.get(1), budget),
@@ -519,7 +653,7 @@ impl Cloudflare {
         }
         resources.sort_by(|a, b| a.name.to_ascii_lowercase().cmp(&b.name.to_ascii_lowercase())
             .then_with(|| a.kind.cmp(&b.kind)));
-        Ok(Discovery { resources, complete, workers_complete, pages_complete, warnings })
+        Ok(Discovery { resources, complete, workers_complete, pages_complete, warnings, deferred })
     }
 }
 

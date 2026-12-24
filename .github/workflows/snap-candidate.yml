@@ -1,0 +1,77 @@
+name: Confined Snap candidate
+
+# Separate deliberate development-only build. No signing or store submission.
+on:
+  push:
+    branches: [dev]
+    paths:
+      - ci/run-snap-candidate.txt
+
+permissions:
+  contents: read
+
+concurrency:
+  group: cfvigil-snap-candidate-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  snap-candidate:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 60
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # actions/checkout@v7.0.1
+        with:
+          persist-credentials: false
+      - uses: actions/setup-node@v7
+        with:
+          node-version: 26.13.0
+      - uses: dtolnay/rust-toolchain@stable
+      - name: Install isolated candidate prerequisites
+        run: |
+          set -euo pipefail
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends \
+            build-essential pkg-config libssl-dev libwebkit2gtk-4.1-dev \
+            libgtk-3-dev libayatana-appindicator3-dev libgtk-layer-shell-dev \
+            libxdo-dev librsvg2-dev libwayland-dev libwayland-bin wayland-protocols \
+            libsecret-1-dev squashfs-tools python3-venv
+          python3 -m venv "$RUNNER_TEMP/snap-policy"
+          "$RUNNER_TEMP/snap-policy/bin/python" -m pip install -r scripts/requirements-ci.txt
+          sudo snap install snapcraft --classic --channel=8.x/stable
+      - name: Build exact locked portal-enabled executable
+        run: |
+          set -euo pipefail
+          pkg-config --atleast-version=0.20.5 libsecret-1
+          cargo build --release --locked -p cfvigil --features snap-portal
+          python3 scripts/snap_candidate.py stage --binary target/release/cfvigil \
+            --project "$RUNNER_TEMP/cfvigil-snap-project"
+      - name: Pack strict development Snap
+        env:
+          PROJECT: ${{ runner.temp }}/cfvigil-snap-project
+          OUTPUT: ${{ runner.temp }}/cfvigil-snap-candidate
+        run: |
+          set -euo pipefail
+          mkdir "$OUTPUT"
+          cd "$PROJECT"
+          sudo /snap/bin/snapcraft pack --destructive-mode --output "$OUTPUT/cfvigil.snap"
+      - name: Verify final Snap metadata and exact payload
+        id: verify
+        env:
+          PROJECT: ${{ runner.temp }}/cfvigil-snap-project
+          OUTPUT: ${{ runner.temp }}/cfvigil-snap-candidate
+        run: |
+          set -euo pipefail
+          VERSION="$("$RUNNER_TEMP/snap-policy/bin/python" scripts/snap_candidate.py verify \
+            --project "$PROJECT" --snap "$OUTPUT/cfvigil.snap")"
+          cd "$OUTPUT"
+          mv cfvigil.snap "cfvigil_${VERSION}_amd64.snap"
+          sha256sum "cfvigil_${VERSION}_amd64.snap" > "cfvigil_${VERSION}_amd64.snap.sha256"
+          sha256sum --check ./*.sha256
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # actions/upload-artifact@v7.0.2
+        with:
+          name: cfvigil-confined-snap-unreleased-candidate
+          path: |
+            ${{ runner.temp }}/cfvigil-snap-candidate/cfvigil_*_amd64.snap
+            ${{ runner.temp }}/cfvigil-snap-candidate/cfvigil_*_amd64.snap.sha256
+          if-no-files-found: error
+          retention-days: 1

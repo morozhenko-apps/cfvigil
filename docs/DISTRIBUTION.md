@@ -8,6 +8,10 @@ The release version is consistent across the Rust package, its lockfile and the 
 
 Release files are grouped by **platform only**. Linux's flat APT index and signed metadata live next to its DEB. A small `latest.json` document points download clients to the approved immutable files instead of maintaining second copies with `latest` filenames. The optional addition of another desktop platform follows the same principle.
 
+## Native AppStream metadata
+
+Ship one upstream `com.morozhenko.cfvigil.metainfo.xml` for native software-center discovery with the next DEB/AppImage candidate. Preserve the existing application identity, `CFVigil.desktop`, executable and truthful tray-led read-only functionality. A release version bump must update the corresponding AppStream release entry. Validate the component offline, compare actual bundle bytes without executing the AppImage, and propagate the exact metadata and mode to the derived TAR.GZ/RPM and eligible downstream recipes. Existing published bytes and legacy archive verification remain unchanged; no Flathub manifest, store submission, new supported platform, or Snap runtime acceptance is implied.
+
 ## Additional Linux format candidates
 
 The existing marker-gated development package job builds DEB and AppImage
@@ -32,11 +36,46 @@ blocks acceptance but retains already verified candidate files for one day.
 Graphical launch and a real previous-version upgrade remain separate gates. Revert the candidate-only implementation and
 its contract independently; existing DEB/AppImage and APT delivery are retained.
 
+The shared native RPM transaction gate uses the official Fedora 45 Linux amd64 image pinned by manifest digest. The old immutable image became unavailable before the transaction could start; the replacement official manifest and config identity were independently verified. Keep the existing Fedora major, signatures, RPM checks and separate Tumbleweed gate. This is a runner prerequisite repair, not proof of package installation. See [Security's distribution plan](https://github.com/morozhenko-apps/security/blob/dev/plans/DISTRIBUTION.md).
+
 ## Signed Linux repository
 
 APT consumes a flat `./` repository with `Packages`, `Packages.gz`, a signed `InRelease` and a public keyring. The indexes must reference exactly the validated DEB. Their SHA-256 entries, gzip contents, package identity, architecture and binary checksums must be consistent. Missing metadata, mismatched signatures or package identity failures stop publication; signature enforcement is never bypassed.
 
 The signing workflow imports only an appropriate signing subkey, not a full private primary key. Private key provisioning, account credentials and emergency rotation procedures belong in the owner's private operational records, **not in this public repository**.
+
+## Confined Snap credential pilot
+
+A separate Linux-only `snap-portal` build feature uses libsecret (minimum
+system version 0.20.5) with the per-application Secret portal. Build it only
+for a strictly confined Snap; the standard DEB, AppImage and Windows
+credential integrations and identities stay unchanged. The Snap launcher
+must select the encrypted file backend, keep its data in the Snap's
+revision-independent private data directory, and reject libsecret test
+overrides. The Snap needs the desktop portal interface, not unrestricted
+password-manager access. Missing or unavailable portal storage remains an
+explicit credential error; no plaintext or host keyring fallback and no
+automatic migration of native credentials. A user connects afresh inside
+the Snap. Confirm writes and removal by readback and preserve the existing
+fail-closed account switch. This feature is not an enabled delivery target:
+source checks are separate from an actual confined build, portal isolation,
+upgrade, removal, and store acceptance. An isolated Ubuntu 24.04 candidate
+workflow builds the locked desktop source with `snap-portal`, stages only the
+verified x86_64 executable and approved app assets, and packs a strictly
+confined core24 development Snap. The candidate version comes from the same
+checked Cargo/Tauri metadata. The packer verifies the final metadata,
+permitted interfaces and exact staged bytes before producing a one-day
+unsigned package/checksum artifact. The GNOME extension creates one configure
+hook for desktop font integration; accept only its desktop plug and specific
+font command chain, and reject other hooks and all slots. No store credentials, upload or release
+manifest are involved. The launcher scopes HOME and XDG configuration to
+the revision user directory so the existing opt-in login registration creates
+the `CFVigil.desktop` file consumed by snapd; snapd starts the confined
+command wrapper, never the unconfined binary. Credential data stays in the
+revision-independent private directory. Verify login registration, tray,
+portal isolation and installed lifecycle on a disposable desktop before
+enabling delivery. Revert the candidate recipe, workflow and launcher changes
+independently of existing native formats.
 
 ## Publication boundaries
 

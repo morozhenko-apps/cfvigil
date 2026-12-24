@@ -8,6 +8,8 @@ const spinner = document.getElementById("save-spinner");
 const token = document.getElementById("token");
 const tokenStatus = document.getElementById("token-status");
 const submit = document.querySelector('button[type="submit"]');
+const disconnect = document.getElementById("disconnect");
+let storedSettings = null;
 let settingsReady = false;
 let settingsLoading = false;
 function setSettingsReady(ready) {
@@ -16,6 +18,7 @@ function setSettingsReady(ready) {
     document.getElementById(id).disabled = !ready;
   }
   submit.disabled = saving || !ready;
+  disconnect.disabled = saving || !ready || !storedSettings?.account_id;
 }
 // Never commit a default/empty draft before native persisted settings load.
 submit.disabled = true;
@@ -23,14 +26,18 @@ let saving = false;
 let tokenPresent = false;
 function showTokenPresence(present) {
   tokenPresent = present;
-  token.placeholder = present ? "••••••••" : t("settings.tokenPlaceholder");
-  tokenStatus.textContent = present ? t("settings.tokenStored") : "";
+  const sameAccount = Boolean(storedSettings?.account_id) &&
+    document.getElementById("account").value.trim() === storedSettings.account_id;
+  const showStored = present && sameAccount;
+  token.placeholder = showStored ? "••••••••" : t("settings.token");
+  tokenStatus.textContent = showStored ? t("settings.tokenStored") : "";
 }
 function setSaving(busy) {
   saving = busy;
   form.setAttribute("aria-busy", String(busy));
   spinner.hidden = !busy;
   submit.disabled = busy || !settingsReady;
+  disconnect.disabled = busy || !settingsReady || !storedSettings?.account_id;
   document.getElementById("cancel").disabled = busy;
   document.getElementById("close-settings").disabled = busy;
 }
@@ -58,7 +65,7 @@ await initializeLanguage({invoke,listen: (event, callback) => window.__TAURI__.e
   }});
 // Select changes are drafts. Only form Submit commits native settings and locale.
 language.addEventListener("change", () => { message.textContent = ""; });
-let storedSettings = null;
+document.getElementById("account").addEventListener("input", () => showTokenPresence(tokenPresent));
 let storedAutostart = null;
 function restoreDraft() {
   if (storedSettings) {
@@ -151,7 +158,8 @@ form.addEventListener("submit", async event => {
     }
     confirmedLanguage = nextLanguage;
     language.value = nextLanguage;
-    if (replacement) {
+    if (!nextAccount) showTokenPresence(false);
+    else if (replacement) {
       showTokenPresence(true);
       // Query only after an actual replacement, not for locale-only Apply.
       void refreshTokenStatus();
@@ -164,6 +172,9 @@ form.addEventListener("submit", async event => {
     message.textContent = t("settings.saved");
     saved = true;
   } catch (error) {
+    // A failed login can have durably disconnected the previous account.
+    // Read back native state so Cancel cannot resurrect a stale draft.
+    await recoverConnectionState();
     message.textContent = diagnosticText(String(error));
   } finally {
     setSaving(false);
@@ -176,10 +187,47 @@ form.addEventListener("submit", async event => {
   }
 });
 
+async function recoverConnectionState() {
+  try {
+    const config = await invoke("get_settings");
+    if (!config || typeof config.account_id !== "string" ||
+        ![60,180,300,600].includes(config.refresh_seconds)) throw Error("Invalid settings response");
+    storedSettings = config;
+    await refreshTokenStatus();
+  } catch {
+    // Do not allow another Apply based on stale state.
+    storedSettings = null;
+    showTokenPresence(false);
+    setSettingsReady(false);
+  }
+}
+
+// Disconnect is an independent action. It never saves other draft fields.
+disconnect.addEventListener("click", async () => {
+  if (saving || !settingsReady || !storedSettings?.account_id) return;
+  setSaving(true);
+  message.textContent = t("settings.saving");
+  try {
+    await invoke("save_settings", {accountId:"", token:null,
+      refreshSeconds:storedSettings.refresh_seconds, language:confirmedLanguage, autostart:null});
+    await recoverConnectionState();
+    restoreDraft();
+    message.textContent = t("settings.saved");
+  } catch (error) {
+    await recoverConnectionState();
+    restoreDraft();
+    message.textContent = diagnosticText(String(error));
+  } finally {
+    setSaving(false);
+    scheduleFit();
+  }
+});
+
 async function refreshTokenStatus() {
   try {
     showTokenPresence(await invoke("get_token_status"));
   } catch {
+    showTokenPresence(false);
     tokenStatus.textContent = t("settings.tokenUnavailable");
   }
 }
@@ -208,6 +256,7 @@ async function loadStoredSettings() {
     storedSettings = config;
     document.getElementById("account").value = config.account_id;
     document.getElementById("interval").value = String(config.refresh_seconds);
+    showTokenPresence(tokenPresent);
     message.textContent = "";
     setSettingsReady(true);
   } catch {

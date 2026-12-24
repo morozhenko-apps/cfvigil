@@ -12,7 +12,7 @@ import subprocess
 import tarfile
 import tempfile
 
-from linux_package_conformance import read_deb_payload, verify_tauri_payload
+from linux_package_conformance import appstream_path, read_deb_payload, verify_appstream, verify_tauri_payload
 
 SEMVER = re.compile(r"(?:0|[1-9][0-9]*)\.(?:0|[1-9][0-9]*)\.(?:0|[1-9][0-9]*)\Z")
 
@@ -21,7 +21,10 @@ def digest(path: Path) -> str:
         return hashlib.file_digest(stream, "sha256").hexdigest()
 
 PLUGIN_PATH = "usr/lib/CFVigil/gstreamer-1.0/libgsttauriasset.so"
+METADATA = appstream_path("CFVigil")
+METADATA_SOURCE = Path(__file__).resolve().parents[1] / "apps/desktop/src-tauri/metainfo/com.morozhenko.cfvigil.metainfo.xml"
 PAYLOAD = {
+    METADATA: 0o644,
     "usr/bin/cfvigil": 0o755,
     PLUGIN_PATH: 0o644,
     "usr/share/applications/CFVigil.desktop": 0o644,
@@ -66,6 +69,9 @@ def read_payload(deb: Path) -> dict[str, bytes]:
     verify_tauri_payload(files, executable="usr/bin/cfvigil", plugin="usr/lib/CFVigil/gstreamer-1.0/libgsttauriasset.so",
                          desktop="usr/share/applications/CFVigil.desktop", icon="usr/share/icons/hicolor/256x256/apps/cfvigil.png",
                          product="CFVigil", binary="cfvigil")
+    verify_appstream(files[METADATA], "CFVigil")
+    if files[METADATA] != METADATA_SOURCE.read_bytes():
+        raise ValueError("DEB AppStream metadata differs from reviewed source")
     return files
 
 

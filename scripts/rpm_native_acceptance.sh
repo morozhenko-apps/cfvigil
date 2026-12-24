@@ -2,7 +2,7 @@
 # Disposable native package-manager test. Never install on the build host.
 set -Eeuo pipefail
 
-FEDORA='quay.io/fedora/fedora@sha256:dc0bbd41d6b4dd39a4e82d24c562976e80c5f9bd0a15ea80f3f649fc6cea824d'
+FEDORA='quay.io/fedora/fedora@sha256:836290ceb325c2ae577b5c0a7535c42c15bbcbb4b9719d49100ce48cfebb3109'
 TUMBLEWEED='registry.opensuse.org/opensuse/tumbleweed@sha256:9cef4b7221f2858a39e1196ed1569870205c29822bd8fc75b7ef41128b399fb4'
 
 refuse() { printf 'RPM acceptance refused: %s\n' "$1" >&2; exit 1; }
@@ -41,6 +41,10 @@ inside() {
   printf 'Native transaction: %s %s\n' "$ID" "${VERSION_ID:-rolling}"
   local expected="$package|$version|1|x86_64" fmt='%{NAME}|%{VERSION}|%{RELEASE}|%{ARCH}'
   [[ $(rpm -qp --qf "$fmt" "$file") == "$expected" ]] || refuse 'wrong RPM identity'
+  local metadata="/usr/share/metainfo/com.morozhenko.$binary.metainfo.xml"
+  local inventory
+  inventory=$(rpm -qpl "$file") || refuse 'candidate inventory unavailable'
+  if grep -Fxq "$metadata" <<< "$inventory"; then files+=("$metadata"); fi
   if rpm -q "$package" >/dev/null 2>&1; then refuse 'package already installed'; fi
   local f
   for f in "${files[@]}"; do [[ ! -e "$f" && ! -L "$f" ]] || refuse 'preexisting product file'; done

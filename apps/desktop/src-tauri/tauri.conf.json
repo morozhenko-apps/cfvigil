@@ -77,7 +77,15 @@
       "deb": {
         "depends": [
           "libgtk-layer-shell0"
-        ]
+        ],
+        "files": {
+          "/usr/share/metainfo/com.morozhenko.cfvigil.metainfo.xml": "metainfo/com.morozhenko.cfvigil.metainfo.xml"
+        }
+      },
+      "appimage": {
+        "files": {
+          "/usr/share/metainfo/com.morozhenko.cfvigil.metainfo.xml": "metainfo/com.morozhenko.cfvigil.metainfo.xml"
+        }
       }
     }
   }

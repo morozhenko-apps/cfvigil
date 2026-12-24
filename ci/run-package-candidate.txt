@@ -196,3 +196,5 @@ Revalidate the complete Linux candidate with the bundled Tauri asset plugin.
 Validate native RPM install, loader, reinstall and removal in isolated Fedora and openSUSE containers.
 
 Validate native DEB clean install, loader verification, same-version reinstall and purge in isolated Ubuntu 24.04; preserve existing native RPM acceptance.
+
+Validate the current AppStream-enabled Linux candidate with the verified Fedora 45 amd64 image pin; no publication.
