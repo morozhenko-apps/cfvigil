@@ -50,6 +50,11 @@ root="/expected/$product-$version-linux-x64"
 plugin="/usr/lib/$appdir/gstreamer-1.0/libgsttauriasset.so"
 files=("/usr/bin/$binary" "$plugin" "/usr/share/applications/$desktop" "/usr/share/icons/hicolor/256x256/apps/$binary.png" "/usr/share/licenses/$package/LICENSE" "/usr/share/licenses/$package/NOTICE")
 originals=("usr/bin/$binary" "${plugin#/}" "usr/share/applications/$desktop" "usr/share/icons/hicolor/256x256/apps/$binary.png" LICENSE NOTICE)
+metadata="usr/share/metainfo/com.morozhenko.$binary.metainfo.xml"
+if [[ -f "$root/$metadata" && ! -L "$root/$metadata" ]]; then
+  files+=("/$metadata")
+  originals+=("$metadata")
+fi
 if pacman -Q "$package" >/dev/null 2>&1; then refuse 'package already installed'; fi
 for f in "${files[@]}"; do [[ ! -e "$f" && ! -L "$f" ]] || refuse 'preexisting product file'; done
 mkdir -p /home/aur-builder/.config
@@ -71,7 +76,7 @@ verify_installed() {
     if grep -Eiq 'not found|undefined symbol' <<< "$output"; then printf '%s\n' "$output" >&2; refuse 'runtime libraries or symbols missing'; fi
   done
   verify_bytes "$data_hash" "$sentinel" || refuse 'synthetic data changed'
-  # Package ownership is the exact six regular file paths; directories are
+  # Package ownership is the exact admitted regular file paths; directories are
   # permitted, but no additional file or symlink may enter the native package.
   local entry count=0
   while IFS= read -r entry; do
@@ -80,7 +85,7 @@ verify_installed() {
     printf '%s\n' "${files[@]}" | grep -Fxq "$entry" || refuse 'unexpected native file'
     count=$((count+1))
   done < <(pacman -Qlq "$package")
-  [[ $count == 6 ]] || refuse 'incomplete native inventory'
+  [[ $count == "${#files[@]}" ]] || refuse 'incomplete native inventory'
 }
 pacman -U --noconfirm "$out"
 verify_installed

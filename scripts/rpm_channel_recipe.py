@@ -15,6 +15,7 @@ import re
 import tarfile
 
 from public_release_manifest import BASE, MAX_BYTES, parse, registry
+from linux_package_conformance import (MAX_APPSTREAM_BYTES, add_appstream_spec, appstream_path, verify_appstream)
 
 PROFILES = {
     "RepoTicker": ("repoticker", "repoticker_version", "repoticker",
@@ -44,7 +45,7 @@ def read_bounded(path: Path, limit: int) -> bytes:
     return data
 
 
-def archive_inventory(path: Path, product: str, version: str) -> None:
+def archive_inventory(path: Path, product: str, version: str) -> bool:
     package, _, appdir, desktop, _ = PROFILES[product]
     binary = "cfvigil" if package == "cf-vigil" else package
     root = f"{product}-{version}-linux-x64/"
@@ -56,6 +57,9 @@ def archive_inventory(path: Path, product: str, version: str) -> None:
         f"run-{binary}": 0o755,
         "README.txt": 0o644, "LICENSE": 0o644, "NOTICE": 0o644,
     }
+    legacy = set(expected)
+    metadata = appstream_path(product)
+    expected[metadata] = 0o644
     seen = set()
     total = 0
     with tarfile.open(path, "r|gz") as archive:
@@ -73,6 +77,14 @@ def archive_inventory(path: Path, product: str, version: str) -> None:
             if stream is None:
                 raise ValueError("Missing archive bytes")
             with stream:
+                if name == metadata:
+                    if member.size > MAX_APPSTREAM_BYTES:
+                        raise ValueError("Oversized AppStream metadata")
+                    data = stream.read(member.size + 1)
+                    if len(data) != member.size:
+                        raise ValueError("Truncated AppStream metadata")
+                    verify_appstream(data, product)
+                    continue
                 prefix = stream.read(min(64, member.size))
                 if name.startswith("usr/bin/") or name.endswith(".so"):
                     if len(prefix) < 64 or prefix[:6] != b"\x7fELF\x02\x01" or prefix[18:20] != b"\x3e\x00":
@@ -85,33 +97,35 @@ def archive_inventory(path: Path, product: str, version: str) -> None:
                     if not chunk:
                         raise ValueError("Truncated archive member")
                     remaining -= len(chunk)
-    if seen != expected.keys():
+    if seen not in (legacy, set(expected)):
         raise ValueError("Incomplete archive")
+    return metadata in seen
 
 
-def verify_source(product: str, version: str, archive: Path, item: dict) -> None:
+def verify_source(product: str, version: str, archive: Path, item: dict) -> bool:
     name = f"{product}-{version}-linux-x64.tar.gz"
     if (archive.name != name or archive.is_symlink() or not archive.is_file()
             or archive.stat().st_size != item["size"] or digest(archive) != item["sha256"]):
         raise ValueError("Archive differs from frozen identity")
-    archive_inventory(archive, product, version)
+    have_metadata = archive_inventory(archive, product, version)
     if digest(archive) != item["sha256"]:
         raise ValueError("Archive changed during validation")
+    return have_metadata
 
 
-def manifest_source(product: str, frozen_manifest: bytes, archive: Path) -> tuple[str, str, dict]:
+def manifest_source(product: str, frozen_manifest: bytes, archive: Path) -> tuple[str, str, dict, bool]:
     value = parse(frozen_manifest, product)
     items = [item for item in value["files"]
              if (item["platform"], item["arch"], item["flavor"], item["format"])
              == ("linux", "x64", "desktop", "tar.gz")]
     if len(items) != 1:
         raise ValueError("Frozen manifest has no TAR.GZ input")
-    verify_source(product, value["version"], archive, items[0])
-    return value["version"], value["commit"], items[0]
+    have_metadata = verify_source(product, value["version"], archive, items[0])
+    return value["version"], value["commit"], items[0], have_metadata
 
 
 def candidate_source(product: str, version: str, commit: str,
-                     archive: Path) -> tuple[str, str, dict]:
+                     archive: Path) -> tuple[str, str, dict, bool]:
     """Bind the existing Linux-only candidate sidecar; no public pointer."""
     if product not in PROFILES or not re.fullmatch(r"[a-f0-9]{40}", commit):
         raise ValueError("Invalid candidate product or source SHA")
@@ -127,33 +141,35 @@ def candidate_source(product: str, version: str, commit: str,
         raise ValueError("Invalid candidate checksum sidecar")
     item = dict(platform="linux", arch="x64", flavor="desktop", format="tar.gz",
                 url=BASE + product + "/" + canonical, sha256=sha, size=archive.stat().st_size)
-    verify_source(product, version, archive, item)
-    return version, commit, item
+    have_metadata = verify_source(product, version, archive, item)
+    return version, commit, item, have_metadata
 
 
 def prepare(product: str, channel: str, frozen_manifest: bytes,
             archive: Path, template: bytes) -> tuple[bytes, dict]:
     if product not in PROFILES or channel not in CHANNELS:
         raise ValueError("Unsupported product/channel")
-    version, commit, item = manifest_source(product, frozen_manifest, archive)
-    return render(product, channel, version, commit, item, template, "manifest_input")
+    version, commit, item, have_metadata = manifest_source(product, frozen_manifest, archive)
+    return render(product, channel, version, commit, item, template, "manifest_input", have_metadata)
 
 
 def prepare_candidate(product: str, channel: str, version: str, commit: str,
                       archive: Path, template: bytes) -> tuple[bytes, dict]:
     if product not in PROFILES or channel not in CHANNELS:
         raise ValueError("Unsupported product/channel")
-    version, commit, item = candidate_source(product, version, commit, archive)
-    return render(product, channel, version, commit, item, template, "unpublished_candidate")
+    version, commit, item, have_metadata = candidate_source(product, version, commit, archive)
+    return render(product, channel, version, commit, item, template, "unpublished_candidate", have_metadata)
 
 
 def render(product: str, channel: str, version: str, commit: str,
-           item: dict, template: bytes, source_authority: str) -> tuple[bytes, dict]:
+           item: dict, template: bytes, source_authority: str, have_metadata: bool) -> tuple[bytes, dict]:
     package, macro, _, _, template_sha = PROFILES[product]
     if not 0 < len(template) <= MAX_SPEC or hashlib.sha256(template).hexdigest() != template_sha:
         raise ValueError("Unreviewed RPM spec template")
     name = f"{product}-{version}-linux-x64.tar.gz"
     spec = template.decode("utf-8")
+    if have_metadata:
+        spec = add_appstream_spec(spec, product)
     fields = {
         f"Name: {package}\n": f"Name: {package}\n",
         f"Version: %{{{macro}}}\n": f"Version: {version}\n",

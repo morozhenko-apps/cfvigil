@@ -13,6 +13,7 @@ import unittest
 ROOT = Path(__file__).resolve().parents[1]
 sys.path.insert(0, str(ROOT / "scripts"))
 from aur_channel_recipe import prepare_candidate as prepare_aur
+from linux_package_conformance import appstream_path
 import aur_native_acceptance as native_aur
 from rpm_channel_recipe import prepare_candidate as prepare_rpm
 from verify_linux_channel_recipes import stage_aur, validate_aur_stage
@@ -26,7 +27,7 @@ WORKFLOW = "package-candidate.yml"
 
 
 class LinuxChannelDryrunContract(unittest.TestCase):
-    def archive(self, root):
+    def archive(self, root, metadata=None):
         version = "1.2.3"
         prefix = f"{PRODUCT}-{version}-linux-x64"
         binary = bytearray(64)
@@ -40,6 +41,8 @@ class LinuxChannelDryrunContract(unittest.TestCase):
             f"run-{BINARY}": (b"launcher", 0o755),
             "README.txt": (b"readme", 0o644), "LICENSE": (b"license", 0o644), "NOTICE": (b"notice", 0o644),
         }
+        if metadata is not None:
+            files[appstream_path(PRODUCT)] = (metadata, 0o644)
         archive = root / (prefix + ".tar.gz")
         with tarfile.open(archive, "w:gz") as out:
             for name, (data, mode) in files.items():
@@ -74,6 +77,37 @@ class LinuxChannelDryrunContract(unittest.TestCase):
                 validate_aur_stage(PRODUCT, source, package)
             with self.assertRaises(ValueError):
                 prepare_rpm(PRODUCT, "copr", "1.2.3", "a"*40, archive, spec_template+b"changed")
+
+    def test_current_metadata_propagates_through_copr_obs_and_aur(self):
+        data = (ROOT / "apps/desktop/src-tauri/metainfo/com.morozhenko.cfvigil.metainfo.xml").read_bytes()
+        metadata = appstream_path(PRODUCT)
+        template = (ROOT / "packaging/rpm/cf-vigil.spec").read_bytes()
+        for variant in (None, data, data.replace(b"com.morozhenko.cfvigil", b"com.example.invalid")):
+            with self.subTest(legacy=variant is None, valid=variant == data), tempfile.TemporaryDirectory() as temp:
+                root = Path(temp); archive, sha = self.archive(root, variant)
+                if variant is not None and variant != data:
+                    for channel in ("copr", "obs"):
+                        with self.assertRaises(ValueError):
+                            prepare_rpm(PRODUCT, channel, "1.2.3", "a"*40, archive, template)
+                    with self.assertRaises(ValueError):
+                        prepare_aur(PRODUCT, "1.2.3", "a"*40, archive)
+                    continue
+                for channel in ("copr", "obs"):
+                    spec, result = prepare_rpm(PRODUCT, channel, "1.2.3", "a"*40, archive, template)
+                    self.assertEqual(metadata.encode() in spec, variant is not None)
+                    self.assertEqual(sha, result["source"]["sha256"])
+                recipe, result = prepare_aur(PRODUCT, "1.2.3", "a"*40, archive)
+                self.assertEqual(metadata.encode() in recipe, variant is not None)
+                work = root / "stage"; work.mkdir(); stage_aur(work, archive, recipe, result)
+                installed = work / "pkg" / metadata
+                if variant is None:
+                    self.assertFalse(installed.exists())
+                else:
+                    self.assertEqual(installed.read_bytes(), data)
+                    self.assertEqual(installed.stat().st_mode & 0o777, 0o644)
+                    installed.write_bytes(b"corrupt")
+                    with self.assertRaises(ValueError):
+                        validate_aur_stage(PRODUCT, work / "src" / f"{PRODUCT}-1.2.3-linux-x64", work / "pkg")
 
     def test_workflow_uses_exact_existing_candidate_without_new_build_or_transport(self):
         text = (ROOT / ".github/workflows" / WORKFLOW).read_text()

@@ -16,7 +16,7 @@ import tarfile
 import tempfile
 
 from aur_channel_recipe import PROFILES, prepare_candidate as prepare_aur
-from linux_package_conformance import verify_cpio_members
+from linux_package_conformance import MAX_APPSTREAM_BYTES, appstream_path, verify_appstream, verify_cpio_members
 from rpm_channel_recipe import (MAX_SPEC, candidate_source, digest, prepare_candidate as prepare_rpm,
                                 read_bounded)
 
@@ -88,7 +88,7 @@ def build_source_package(work: Path, archive: Path, spec_data: bytes, receipt: d
     print(f"PASS {channel}: real source RPM and exact two-file readback ({package} {version})")
 
 
-def aur_payload(product: str) -> dict[str, tuple[str, int]]:
+def aur_payload(product: str, have_metadata: bool = False) -> dict[str, tuple[str, int]]:
     profile = PROFILES[product]
     binary, appdir, desktop = (profile[key] for key in ("binary", "appdir", "desktop"))
     payload = {
@@ -97,6 +97,8 @@ def aur_payload(product: str) -> dict[str, tuple[str, int]]:
         f"usr/share/applications/{desktop}": 0o644,
         f"usr/share/icons/hicolor/256x256/apps/{binary}.png": 0o644,
     }
+    if have_metadata:
+        payload[appstream_path(product)] = 0o644
     expected = {name: (name, mode) for name, mode in payload.items()}
     for name in ("LICENSE", "NOTICE"):
         expected[f"usr/share/licenses/{binary}-bin/{name}"] = (name, 0o644)
@@ -104,7 +106,13 @@ def aur_payload(product: str) -> dict[str, tuple[str, int]]:
 
 
 def validate_aur_stage(product: str, source: Path, package_root: Path):
-    expected = aur_payload(product)
+    metadata = source / appstream_path(product)
+    have_metadata = metadata.exists() or metadata.is_symlink()
+    if have_metadata:
+        if metadata.is_symlink() or not metadata.is_file():
+            raise ValueError("Invalid AppStream source")
+        verify_appstream(read_bounded(metadata, MAX_APPSTREAM_BYTES), product)
+    expected = aur_payload(product, have_metadata)
     inventory = set()
     directories = {str(parent) for name in expected for parent in Path(name).parents if str(parent) != "."}
     for path in package_root.rglob("*"):
@@ -143,13 +151,13 @@ def stage_aur(work: Path, archive: Path, recipe: bytes, receipt: dict):
     execute(["bash", "-eu", "-c", 'source "$1"; srcdir="$2"; pkgdir="$3"; package',
              "candidate", str(script), str(source_dir), str(package_root)], env)
     validate_aur_stage(product, source_dir / f"{product}-{version}-linux-x64", package_root)
-    print(f"PASS aur: exact six-file package() staging ({receipt['pkgname']} {version}); not makepkg/pacman")
+    print(f"PASS aur: exact package() staging ({receipt['pkgname']} {version}); not makepkg/pacman")
 
 
 def verify(product: str, version: str, commit: str, archive: Path, template: bytes, work_root: Path):
     if not work_root.is_dir() or work_root.is_symlink():
         raise ValueError("Expected disposable candidate workspace")
-    _, _, identity = candidate_source(product, version, commit, archive)
+    _, _, identity, _ = candidate_source(product, version, commit, archive)
     with tempfile.TemporaryDirectory(prefix="channel-dryrun-", dir=work_root) as directory:
         root = Path(directory).resolve()
         source = root / archive.name

@@ -14,6 +14,7 @@ import tempfile
 import tarfile
 
 from public_release_manifest import MAX_BYTES
+from linux_package_conformance import appstream_path
 from rpm_channel_recipe import candidate_source, manifest_source, read_bounded
 
 # These names were checked against the public Arch x86_64 package index.
@@ -39,23 +40,25 @@ PROFILES = {
 def prepare(product: str, frozen_manifest: bytes, archive: Path) -> tuple[bytes, dict]:
     if product not in PROFILES:
         raise ValueError("Unsupported AUR product")
-    version, commit, item = manifest_source(product, frozen_manifest, archive)
-    return render(product, version, commit, item, "manifest_input")
+    version, commit, item, have_metadata = manifest_source(product, frozen_manifest, archive)
+    return render(product, version, commit, item, "manifest_input", have_metadata)
 
 
 def prepare_candidate(product: str, version: str, commit: str, archive: Path) -> tuple[bytes, dict]:
     if product not in PROFILES:
         raise ValueError("Unsupported AUR product")
-    version, commit, item = candidate_source(product, version, commit, archive)
-    return render(product, version, commit, item, "unpublished_candidate")
+    version, commit, item, have_metadata = candidate_source(product, version, commit, archive)
+    return render(product, version, commit, item, "unpublished_candidate", have_metadata)
 
 
 def render(product: str, version: str, commit: str, item: dict,
-           source_authority: str) -> tuple[bytes, dict]:
+           source_authority: str, have_metadata: bool) -> tuple[bytes, dict]:
     profile = PROFILES[product]
     binary, appdir, desktop = (profile[k] for k in ("binary", "appdir", "desktop"))
     root = f"{product}-{version}-linux-x64"
     deps = " ".join(f"'{dependency}'" for dependency in profile["depends"])
+    metadata = appstream_path(product)
+    metadata_install = f'  install -Dm644 {metadata} "$pkgdir/{metadata}"\n' if have_metadata else ""
     # All interpolated values are either fixed reviewed product constants or
     # strictly validated canonical manifest fields. No external shell text is
     # accepted. Actual maintainer identification remains an owner decision.
@@ -82,7 +85,7 @@ package() {{
   install -Dm644 usr/lib/{appdir}/gstreamer-1.0/libgsttauriasset.so "$pkgdir/usr/lib/{appdir}/gstreamer-1.0/libgsttauriasset.so"
   install -Dm644 usr/share/applications/{desktop} "$pkgdir/usr/share/applications/{desktop}"
   install -Dm644 usr/share/icons/hicolor/256x256/apps/{binary}.png "$pkgdir/usr/share/icons/hicolor/256x256/apps/{binary}.png"
-  install -Dm644 LICENSE "$pkgdir/usr/share/licenses/$pkgname/LICENSE"
+{metadata_install}  install -Dm644 LICENSE "$pkgdir/usr/share/licenses/$pkgname/LICENSE"
   install -Dm644 NOTICE "$pkgdir/usr/share/licenses/$pkgname/NOTICE"
 }}
 """.encode("utf-8")
