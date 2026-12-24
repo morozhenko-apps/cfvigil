@@ -1,0 +1,11 @@
+#!/bin/sh
+# Entry point for the separate strictly confined snap-portal binary only.
+set -eu
+[ "${SNAP_NAME:-}" = cfvigil ] || exit 1
+case "${SNAP:-}" in /*) ;; *) exit 1 ;; esac
+case "${SNAP_USER_COMMON:-}" in /*) ;; *) exit 1 ;; esac
+# Never inherit test credential material or route to the host Secret Service.
+unset SECRET_FILE_TEST_PASSWORD SECRET_FILE_TEST_PATH
+export SECRET_BACKEND=file
+export XDG_DATA_HOME="$SNAP_USER_COMMON/.local/share"
+exec "$SNAP/usr/bin/cfvigil" "$@"

@@ -14,6 +14,10 @@ mod polling_policy;
 mod security;
 mod storage;
 mod resource_cache;
+#[cfg(all(feature = "snap-portal", not(target_os = "linux")))]
+compile_error!("snap-portal is Linux-only");
+#[cfg(all(feature = "snap-portal", target_os = "linux"))]
+mod snap_portal;
 #[cfg(test)]
 mod test_http;
 #[cfg(target_os = "linux")]
@@ -51,7 +55,9 @@ use tauri::{
     tray::{MouseButton, MouseButtonState, TrayIconBuilder, TrayIconEvent},
 };
 
+#[cfg(not(feature = "snap-portal"))]
 const KEYRING_SERVICE: &str = "com.morozhenko.cfvigil.cloudflare";
+#[cfg(not(feature = "snap-portal"))]
 const KEYRING_USER: &str = "cloudflare-api-token-v1";
 const CARD_WIDTH: f64 = 390.0;
 
@@ -183,15 +189,47 @@ fn write_json<T: Serialize>(app: &AppHandle, name: &str, data: &T) -> Result<(),
     storage::write_atomic(&data_path(app, name)?, data, storage::MAX_JSON_BYTES)
 }
 
+#[cfg(not(feature = "snap-portal"))]
 fn token_entry() -> Result<keyring::Entry, String> {
     keyring::Entry::new(KEYRING_SERVICE, KEYRING_USER)
         .map_err(|_| msg::ERROR_CREDENTIAL_STORE.into())
 }
 
+#[cfg(not(feature = "snap-portal"))]
 fn load_token() -> Result<String, String> {
     token_entry()?
         .get_password()
         .map_err(|_| msg::ERROR_TOKEN_LOCKED.into())
+}
+
+#[cfg(feature = "snap-portal")]
+fn load_token() -> Result<String, String> {
+    snap_portal::read()?.ok_or_else(|| msg::ERROR_TOKEN_LOCKED.into())
+}
+
+#[cfg(not(feature = "snap-portal"))]
+fn token_status() -> Result<bool, String> {
+    let entry = token_entry()?;
+    match entry.get_password() {
+        Ok(value) => Ok(!value.is_empty()),
+        Err(keyring::Error::NoEntry) => Ok(false),
+        Err(_) => Err(msg::ERROR_TOKEN_LOCKED.to_owned()),
+    }
+}
+
+#[cfg(feature = "snap-portal")]
+fn token_status() -> Result<bool, String> {
+    snap_portal::read().map(|value| value.is_some_and(|token| !token.is_empty()))
+}
+
+#[cfg(not(feature = "snap-portal"))]
+fn store_token(secret: &str) -> Result<(), String> {
+    token_entry()?.set_password(secret).map_err(|_| msg::ERROR_TOKEN_WRITE.into())
+}
+
+#[cfg(feature = "snap-portal")]
+fn store_token(secret: &str) -> Result<(), String> {
+    snap_portal::store(secret)
 }
 
 /// Check keyring presence without exposing a token string to the WebView.
@@ -202,14 +240,7 @@ async fn get_token_status(state: State<'_, AppState>) -> Result<bool, String> {
     if state.config.lock().unwrap().account_id.is_empty() {
         return Ok(false);
     }
-    tauri::async_runtime::spawn_blocking(|| {
-        let entry = token_entry()?;
-        match entry.get_password() {
-            Ok(value) => Ok(!value.is_empty()),
-            Err(keyring::Error::NoEntry) => Ok(false),
-            Err(_) => Err(msg::ERROR_TOKEN_LOCKED.to_owned()),
-        }
-    }).await.map_err(|_| msg::ERROR_CREDENTIAL_SERVICE) ?
+    tauri::async_runtime::spawn_blocking(token_status).await.map_err(|_| msg::ERROR_CREDENTIAL_SERVICE) ?
 }
 
 
@@ -382,11 +413,17 @@ fn commit_credential_transition(
     }
 }
 
+#[cfg(not(feature = "snap-portal"))]
 fn erase_token() -> Result<(), String> {
     match token_entry()?.delete_credential() {
         Ok(()) | Err(keyring::Error::NoEntry) => Ok(()),
         Err(_) => Err(msg::ERROR_TOKEN_DELETE.into()),
     }
+}
+
+#[cfg(feature = "snap-portal")]
+fn erase_token() -> Result<(), String> {
+    snap_portal::erase()
 }
 
 fn account_history_filename(account_id: &str) -> Option<String> {
@@ -569,7 +606,7 @@ async fn save_settings(
                     })?;
                     write_json(&handle, "incident-state.json", &IncidentJournal::empty(&config.account_id))
                 },
-                |secret| token_entry()?.set_password(secret).map_err(|_| msg::ERROR_TOKEN_WRITE.into()),
+                store_token,
             )
         }).await.map_err(|_| msg::ERROR_CREDENTIAL_SERVICE)??;
     }

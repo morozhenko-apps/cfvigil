@@ -7,7 +7,7 @@ import unittest
 import yaml
 
 ROOT = Path(__file__).resolve().parents[1]
-SPEC = {'workflow': 'checks.yml', 'gate': 'stable', 'gate_name': 'Stable UI and Rust verification', 'workers': ['javascript', 'distribution', 'rust'], 'results': {'JS_RESULT': 'javascript', 'PYTHON_RESULT': 'distribution', 'RUST_RESULT': 'rust'}, 'budgets': {'scope': 5, 'javascript': 10, 'distribution': 10, 'rust': 20, 'stable': 5}, 'caches': 1, 'once': ['node --test tests/*.test.mjs', "unittest discover -s tests -p 'test_release_*.py'", 'cargo test --locked -p cfvigil']}
+SPEC = {'workflow': 'checks.yml', 'gate': 'stable', 'gate_name': 'Stable UI and Rust verification', 'workers': ['javascript', 'distribution', 'rust'], 'results': {'JS_RESULT': 'javascript', 'PYTHON_RESULT': 'distribution', 'RUST_RESULT': 'rust'}, 'budgets': {'scope': 5, 'javascript': 10, 'distribution': 10, 'rust': 20, 'stable': 5}, 'caches': 1, 'once': ['node --test tests/*.test.mjs', "python3 -m unittest discover -s tests -p 'test_release_*.py'", 'cargo check --locked -p cfvigil', 'cargo test --locked -p cfvigil', 'cargo check --locked -p cfvigil --features snap-portal', 'cargo test --locked -p cfvigil --features snap-portal snap_portal::tests']}
 WRITER = "${{ github.ref == 'refs/heads/dev' && github.event_name != 'pull_request' }}"
 CACHE = 'Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0'
 
@@ -54,9 +54,12 @@ class CIPolicyTests(unittest.TestCase):
         commands = '\n'.join(s.get('run','') for j in self.doc['jobs'].values() for s in j.get('steps', []))
         self.assertNotIn('seq 1 10', commands)
         self.assertNotIn('continue-on-error', commands)
+        lines = [line.strip() for line in commands.splitlines()]
         for command in SPEC['once']:
-            self.assertEqual(commands.count(command), 1, command)
-        for line in commands.splitlines():
+            self.assertEqual(lines.count(command), 1, command)
+        rust_checks = [line for line in lines if line.startswith(('cargo test ', 'cargo check '))]
+        self.assertCountEqual(rust_checks, [line for line in SPEC['once'] if line.startswith('cargo ')])
+        for line in lines:
             if any('cargo ' + verb in line for verb in ('test ', 'check ', 'clippy ')):
                 self.assertIn('--locked', line)
 
