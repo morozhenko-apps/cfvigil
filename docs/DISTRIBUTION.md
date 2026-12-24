@@ -36,6 +36,8 @@ blocks acceptance but retains already verified candidate files for one day.
 Graphical launch and a real previous-version upgrade remain separate gates. Revert the candidate-only implementation and
 its contract independently; existing DEB/AppImage and APT delivery are retained.
 
+The shared native RPM transaction gate uses the official Fedora 45 Linux amd64 image pinned by manifest digest. The old immutable image became unavailable before the transaction could start; the replacement official manifest and config identity were independently verified. Keep the existing Fedora major, signatures, RPM checks and separate Tumbleweed gate. This is a runner prerequisite repair, not proof of package installation. See [Security's distribution plan](https://github.com/morozhenko-apps/security/blob/dev/plans/DISTRIBUTION.md).
+
 ## Signed Linux repository
 
 APT consumes a flat `./` repository with `Packages`, `Packages.gz`, a signed `InRelease` and a public keyring. The indexes must reference exactly the validated DEB. Their SHA-256 entries, gzip contents, package identity, architecture and binary checksums must be consistent. Missing metadata, mismatched signatures or package identity failures stop publication; signature enforcement is never bypassed.
