@@ -65,7 +65,7 @@ jobs:
       - name: Install isolated contract prerequisites
         run: |
           sudo apt-get update
-          sudo apt-get install -y --no-install-recommends python3-pil python3-venv dpkg-dev gnupg gpgv squashfs-tools
+          sudo apt-get install -y --no-install-recommends python3-pil python3-venv dpkg-dev gnupg gpgv squashfs-tools appstream
       - name: Stable release and synthetic icon contracts once
         run: |
           python3 -m unittest discover -s tests -p 'test_release_*.py'

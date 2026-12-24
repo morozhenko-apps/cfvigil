@@ -37,7 +37,7 @@ jobs:
             build-essential curl file wget pkg-config libssl-dev dpkg-dev \
             libwebkit2gtk-4.1-dev libgtk-3-dev libayatana-appindicator3-dev \
             libgtk-layer-shell-dev libxdo-dev librsvg2-dev libfuse2t64 \
-            libwayland-dev libwayland-bin wayland-protocols python3-pil rpm
+            libwayland-dev libwayland-bin wayland-protocols python3-pil rpm appstream squashfs-tools
       - name: Check versions, source contracts and unit tests
         shell: bash
         run: |
@@ -67,6 +67,7 @@ jobs:
           node scripts/candidate-assets.mjs collect \
             --source target/release/bundle --target "$CANDIDATE_OUT"
           VERSION="$(node scripts/candidate-version.mjs --check)"
+          python3 scripts/verify_native_metadata.py --output "$CANDIDATE_OUT" --version "$VERSION"
           python3 scripts/linux_archive.py --deb "$CANDIDATE_OUT/cfvigil_${VERSION}_amd64.deb" --version "$VERSION" --output "$CANDIDATE_OUT"
           python3 scripts/linux_rpm.py --deb "$CANDIDATE_OUT/cfvigil_${VERSION}_amd64.deb" --archive "$CANDIDATE_OUT/CFVigil-${VERSION}-linux-x64.tar.gz" --version "$VERSION" --output "$CANDIDATE_OUT"
           python3 scripts/finalize_linux_candidate.py --output "$CANDIDATE_OUT" --version "$VERSION" --commit "$GITHUB_SHA"
