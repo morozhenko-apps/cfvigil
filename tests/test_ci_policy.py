@@ -1,12 +1,17 @@
 """CI structure plus real Git and actual Bash admission; no product mocks."""
 from pathlib import Path
 import os
+import copy
+import sys
+import shutil
 import subprocess
 import tempfile
 import unittest
 import yaml
 
 ROOT = Path(__file__).resolve().parents[1]
+sys.path.insert(0, str(ROOT / 'scripts'))
+import snap_candidate
 SPEC = {'workflow': 'checks.yml', 'gate': 'stable', 'gate_name': 'Stable UI and Rust verification', 'workers': ['javascript', 'distribution', 'rust'], 'results': {'JS_RESULT': 'javascript', 'PYTHON_RESULT': 'distribution', 'RUST_RESULT': 'rust'}, 'budgets': {'scope': 5, 'javascript': 10, 'distribution': 10, 'rust': 20, 'stable': 5}, 'caches': 1, 'once': ['node --test tests/*.test.mjs', "python3 -m unittest discover -s tests -p 'test_release_*.py'", 'cargo check --locked -p cfvigil', 'cargo test --locked -p cfvigil', 'cargo check --locked -p cfvigil --features snap-portal', 'cargo test --locked -p cfvigil --features snap-portal snap_portal::tests']}
 WRITER = "${{ github.ref == 'refs/heads/dev' && github.event_name != 'pull_request' }}"
 CACHE = 'Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0'
@@ -64,7 +69,7 @@ class CIPolicyTests(unittest.TestCase):
                 self.assertIn('--locked', line)
 
     def test_GivenDevelopmentCandidates_WhenParsed_ThenOnlyTheirOwnMarkerCanBuildPrivatePackages(self):
-        for name,marker in (('package-candidate.yml','ci/run-package-candidate.txt'),('windows-candidate.yml','ci/run-windows-candidate.txt')):
+        for name,marker in (('package-candidate.yml','ci/run-package-candidate.txt'),('windows-candidate.yml','ci/run-windows-candidate.txt'),('snap-candidate.yml','ci/run-snap-candidate.txt')):
             with self.subTest(workflow=name):
                 doc=workflow(name)
                 self.assertEqual(doc['on'],{'push':{'branches':['dev'],'paths':[marker]}})
@@ -139,5 +144,142 @@ class CIPolicyTests(unittest.TestCase):
         env={**os.environ,'GITHUB_EVENT_NAME':'workflow_dispatch'};env.pop('GITHUB_OUTPUT',None)
         run=subprocess.run(['bash',str(ROOT/'scripts/ci-pr-scope.sh')],env=env,capture_output=True,text=True)
         self.assertNotEqual(run.returncode,0)
+
+class SnapCandidatePolicyTests(unittest.TestCase):
+    def setUp(self):
+        self.version = snap_candidate.source_version()
+        self.meta = {
+            'name': 'cfvigil', 'version': self.version, 'base': 'core24',
+            'grade': 'devel', 'confinement': 'strict', 'architectures': ['amd64'],
+            'apps': {'cfvigil': {'command': 'usr/bin/launch-cfvigil',
+                                 'autostart': 'CFVigil.desktop',
+                                 'plugs': ['network', 'desktop', 'desktop-legacy', 'wayland', 'x11',
+                                           'opengl', 'gsettings', 'gtk-3-themes', 'gnome-46-2404']}},
+            'plugs': {'gtk-3-themes': {'interface': 'content'}, 'gnome-46-2404': {'interface': 'content'},
+                      'desktop': {'interface': 'desktop', 'mount-host-font-cache': False}},
+        }
+
+    def test_GivenCandidateRecipe_WhenParsed_ThenOnlyConfinedDevelopmentBuildIsConfigured(self):
+        recipe = yaml.safe_load((ROOT / 'packaging/snap/snapcraft.yaml.in').read_text().replace('@VERSION@', self.version))
+        self.assertEqual(recipe['version'], self.version)
+        self.assertEqual(recipe['name'], 'cfvigil')
+        self.assertEqual(recipe['base'], 'core24')
+        self.assertEqual(recipe['confinement'], 'strict')
+        self.assertEqual(recipe['grade'], 'devel')
+        self.assertEqual(set(recipe['platforms']), {'amd64'})
+        self.assertEqual(recipe['apps'], {'cfvigil': {'command': 'usr/bin/launch-cfvigil',
+                         'desktop': 'usr/share/applications/cfvigil.desktop', 'autostart': 'CFVigil.desktop',
+                         'extensions': ['gnome'], 'plugs': ['network']}})
+        self.assertEqual(recipe['parts']['cfvigil']['source'], 'payload')
+        self.assertIn('libsecret-1-0', recipe['parts']['cfvigil']['stage-packages'])
+        product = __import__('json').loads((ROOT / 'apps/desktop/src-tauri/tauri.conf.json').read_text())
+        self.assertEqual(recipe['apps']['cfvigil']['autostart'], product['productName'] + '.desktop')
+        job = workflow('snap-candidate.yml')['jobs']['snap-candidate']
+        self.assertEqual(job['runs-on'], 'ubuntu-24.04')
+        self.assertEqual(job['timeout-minutes'], '60')
+        commands = '\n'.join(step.get('run', '') for step in job['steps'])
+        self.assertIn('cargo build --release --locked -p cfvigil --features snap-portal', commands)
+        self.assertIn('scripts/snap_candidate.py verify', commands)
+        self.assertIn('sudo /snap/bin/snapcraft pack --destructive-mode', commands)
+        self.assertNotIn('snapcraft upload', commands)
+        self.assertNotIn('snapcraft release', commands)
+        self.assertNotIn('snap install --dangerous', commands)
+        self.assertNotIn('${{ secrets.', str(job))
+        upload = job['steps'][-1]['with']
+        self.assertEqual(upload['retention-days'], '1')
+        self.assertEqual(upload['if-no-files-found'], 'error')
+        self.assertEqual(len(upload['path'].splitlines()), 2)
+
+    def test_GivenSnapMetadata_WhenValidated_ThenOnlyExpectedIdentityAndPermissionsPass(self):
+        snap_candidate.validate_metadata(self.meta, self.version)
+        without_grade = dict(self.meta)
+        del without_grade['grade']
+        snap_candidate.validate_metadata(without_grade, self.version)
+        for key, value in {'name': 'other', 'version': '0.0.0', 'base': 'core22', 'grade': 'stable',
+                           'confinement': 'classic', 'architectures': ['arm64'], 'hooks': {'install': {}},
+                           'slots': {'unexpected': {}}}.items():
+            with self.subTest(key=key):
+                with self.assertRaises(ValueError):
+                    snap_candidate.validate_metadata({**self.meta, key: value}, self.version)
+        for key, value in [('command', 'usr/bin/cfvigil'), ('autostart', 'other.desktop'), ('daemon', 'simple'),
+                           ('slots', ['unexpected']), ('plugs', ['network']), ('plugs', ['desktop'])]:
+            with self.subTest(key=key, value=value):
+                meta = copy.deepcopy(self.meta)
+                meta['apps']['cfvigil'][key] = value
+                with self.assertRaises(ValueError):
+                    snap_candidate.validate_metadata(meta, self.version)
+        for plug in ['password-manager-service', 'home', 'system-files', 'personal-files', 'network-bind', 'process-control']:
+            with self.subTest(plug=plug):
+                meta = copy.deepcopy(self.meta)
+                meta['apps']['cfvigil']['plugs'].append(plug)
+                with self.assertRaises(ValueError):
+                    snap_candidate.validate_metadata(meta, self.version)
+                meta = copy.deepcopy(self.meta)
+                meta['plugs'][plug] = {'interface': plug}
+                with self.assertRaises(ValueError):
+                    snap_candidate.validate_metadata(meta, self.version)
+        meta = copy.deepcopy(self.meta)
+        meta['plugs']['desktop']['interface'] = 'password-manager-service'
+        with self.assertRaises(ValueError):
+            snap_candidate.validate_metadata(meta, self.version)
+        meta = copy.deepcopy(self.meta)
+        meta['apps']['unexpected'] = meta['apps']['cfvigil']
+        with self.assertRaises(ValueError):
+            snap_candidate.validate_metadata(meta, self.version)
+
+    def test_GivenRealElfAndSquashfs_WhenStagedAndVerified_ThenBytesAndMetadataAreExact(self):
+        with tempfile.TemporaryDirectory(prefix='snap-candidate-test-') as tmp:
+            root = Path(tmp)
+            # A real, inert ELF fixture exercises the dependency contract. It is not the application.
+            (root / 'lib.c').write_text('int fixture(void) { return 7; }\n')
+            (root / 'main.c').write_text('extern int fixture(void); int main(void) { return fixture(); }\n')
+            lib = root / 'libsecret-1.so.0'
+            binary = root / 'fixture'
+            subprocess.run(['cc', '-shared', '-fPIC', '-Wl,-soname,libsecret-1.so.0', str(root / 'lib.c'), '-o', str(lib)], check=True)
+            subprocess.run(['cc', str(root / 'main.c'), '-L'+str(root), '-l:libsecret-1.so.0', '-o', str(binary)], check=True)
+            project = root / 'project'
+            self.assertEqual(snap_candidate.stage(binary, project), self.version)
+            self.assertEqual((project / 'payload' / snap_candidate.BINARY).read_bytes(), binary.read_bytes())
+            existing = project / 'payload' / 'usr/bin/launch-cfvigil'
+            self.assertEqual(existing.stat().st_mode & 0o777, 0o755)
+            with self.assertRaises(ValueError):
+                snap_candidate.stage(binary, project)
+            with self.assertRaises(ValueError):
+                snap_candidate.verify_binary(Path('/usr/bin/true'))
+            with self.assertRaises(ValueError):
+                snap_candidate.verify_binary(lib)
+            link = root / 'link'
+            link.symlink_to(binary)
+            with self.assertRaises(ValueError):
+                snap_candidate.verify_binary(link)
+            payload = root / 'archive-root'
+            shutil.copytree(project / 'payload', payload)
+            (payload / 'meta/gui').mkdir(parents=True)
+            (payload / 'meta/snap.yaml').write_text(yaml.safe_dump(self.meta))
+            (payload / 'meta/gui/cfvigil.desktop').write_bytes((payload / 'usr/share/applications/cfvigil.desktop').read_bytes())
+            snap = root / 'candidate.snap'
+            def pack():
+                subprocess.run(['mksquashfs', str(payload), str(snap), '-noappend', '-processors', '1', '-no-progress'],
+                               check=True, stdout=subprocess.DEVNULL)
+            pack()
+            self.assertEqual(snap_candidate.verify(snap, project), self.version)
+            # Keep the stage source authoritative: mutate only the exported artifact.
+            meta = copy.deepcopy(self.meta)
+            meta['confinement'] = 'devmode'
+            (payload / 'meta/snap.yaml').write_text(yaml.safe_dump(meta))
+            pack()
+            with self.assertRaises(ValueError):
+                snap_candidate.verify(snap, project)
+            (payload / 'meta/snap.yaml').write_text(yaml.safe_dump(self.meta))
+            (payload / 'usr/bin/launch-cfvigil').write_text('#!/bin/sh\nexit 0\n')
+            pack()
+            with self.assertRaises(ValueError):
+                snap_candidate.verify(snap, project)
+            (payload / 'usr/bin/launch-cfvigil').write_bytes(existing.read_bytes())
+            (payload / 'meta/gui/cfvigil.desktop').write_text('[Desktop Entry]\nExec=usr/bin/cfvigil\n')
+            pack()
+            with self.assertRaises(ValueError):
+                snap_candidate.verify(snap, project)
+
 
 if __name__=='__main__': unittest.main()
