@@ -83,7 +83,15 @@ def validate_metadata(meta, version):
         require(meta.get(key) == value, 'Invalid Snap ' + key)
     # Grade is a build-time Snapcraft attribute and may be absent from snap.yaml.
     require(meta.get('grade', 'devel') == 'devel', 'Invalid candidate grade')
-    require(not meta.get('slots') and not meta.get('hooks'), 'Unexpected Snap slots or hooks')
+    require(not meta.get('slots'), 'Unexpected Snap slots')
+    # The core24 GNOME extension declares this configure hook for font setup.
+    # No extra hook, slot, interface or command-chain entry is admitted.
+    require(meta.get('hooks') == {
+        'configure': {
+            'plugs': ['desktop'],
+            'command-chain': ['snap/command-chain/hooks-configure-fonts'],
+        },
+    }, 'Unexpected or missing GNOME font configure hook')
     apps = meta.get('apps')
     require(isinstance(apps, dict) and set(apps) == {'cfvigil'}, 'Unexpected Snap applications')
     app = apps['cfvigil']

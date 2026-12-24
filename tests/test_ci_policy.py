@@ -151,6 +151,8 @@ class SnapCandidatePolicyTests(unittest.TestCase):
         self.meta = {
             'name': 'cfvigil', 'version': self.version, 'base': 'core24',
             'grade': 'devel', 'confinement': 'strict', 'architectures': ['amd64'],
+            'hooks': {'configure': {'plugs': ['desktop'],
+                                    'command-chain': ['snap/command-chain/hooks-configure-fonts']}},
             'apps': {'cfvigil': {'command': 'usr/bin/launch-cfvigil',
                                  'autostart': 'CFVigil.desktop',
                                  'plugs': ['network', 'desktop', 'desktop-legacy', 'wayland', 'x11',
@@ -226,6 +228,27 @@ class SnapCandidatePolicyTests(unittest.TestCase):
         meta['apps']['unexpected'] = meta['apps']['cfvigil']
         with self.assertRaises(ValueError):
             snap_candidate.validate_metadata(meta, self.version)
+
+    def test_GivenGnomeFontHook_WhenValidated_ThenOnlyExactDesktopHookPasses(self):
+        snap_candidate.validate_metadata(self.meta, self.version)
+        absent = copy.deepcopy(self.meta)
+        del absent['hooks']
+        with self.assertRaises(ValueError):
+            snap_candidate.validate_metadata(absent, self.version)
+        for hooks in ({}, None, [], {'install': {}},
+                      {'configure': {}, 'install': {}},
+                      {'configure': {'plugs': ['desktop', 'network'],
+                                     'command-chain': ['snap/command-chain/hooks-configure-fonts']}},
+                      {'configure': {'plugs': ['password-manager-service'],
+                                     'command-chain': ['snap/command-chain/hooks-configure-fonts']}},
+                      {'configure': {'plugs': ['desktop'], 'command-chain': ['usr/bin/cfvigil']}},
+                      {'configure': {'plugs': ['desktop'],
+                                     'command-chain': ['snap/command-chain/hooks-configure-fonts', 'usr/bin/cfvigil']}},
+                      {'configure': {'plugs': ['desktop'],
+                                     'command-chain': ['snap/command-chain/hooks-configure-fonts'],
+                                     'environment': {'UNEXPECTED': '1'}}}):
+            with self.subTest(hooks=hooks), self.assertRaises(ValueError):
+                snap_candidate.validate_metadata({**self.meta, 'hooks': hooks}, self.version)
 
     def test_GivenRealElfAndSquashfs_WhenStagedAndVerified_ThenBytesAndMetadataAreExact(self):
         with tempfile.TemporaryDirectory(prefix='snap-candidate-test-') as tmp:
