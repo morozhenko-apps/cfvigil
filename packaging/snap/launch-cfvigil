@@ -4,8 +4,12 @@ set -eu
 [ "${SNAP_NAME:-}" = cfvigil ] || exit 1
 case "${SNAP:-}" in /*) ;; *) exit 1 ;; esac
 case "${SNAP_USER_COMMON:-}" in /*) ;; *) exit 1 ;; esac
+case "${SNAP_USER_DATA:-}" in /*) ;; *) exit 1 ;; esac
 # Never inherit test credential material or route to the host Secret Service.
 unset SECRET_FILE_TEST_PASSWORD SECRET_FILE_TEST_PATH
 export SECRET_BACKEND=file
+# auto-launch 0.6 uses HOME/.config/autostart; snapd reads that revision directory.
+export HOME="$SNAP_USER_DATA"
+export XDG_CONFIG_HOME="$SNAP_USER_DATA/.config"
 export XDG_DATA_HOME="$SNAP_USER_COMMON/.local/share"
 exec "$SNAP/usr/bin/cfvigil" "$@"

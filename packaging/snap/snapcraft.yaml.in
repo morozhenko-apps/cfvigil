@@ -1,0 +1,30 @@
+name: cfvigil
+base: core24
+version: '@VERSION@'
+summary: Cloudflare deployment and incident monitoring
+description: |
+  Read-only desktop companion for Cloudflare Workers and Pages deployments
+  and incident monitoring.
+license: Apache-2.0
+grade: devel
+confinement: strict
+platforms:
+  amd64:
+apps:
+  cfvigil:
+    command: usr/bin/launch-cfvigil
+    desktop: usr/share/applications/cfvigil.desktop
+    autostart: CFVigil.desktop
+    extensions: [gnome]
+    plugs: [network]
+parts:
+  cfvigil:
+    plugin: dump
+    source: payload
+    stage-packages:
+      - libwebkit2gtk-4.1-0
+      - libgtk-layer-shell0
+      - libayatana-appindicator3-1
+      - libsecret-1-0
+      - libxdo3
+      - ca-certificates
