@@ -14,7 +14,10 @@ import linux_archive as subject
 VERSION = "1.0.0"
 PREFIX = f"CFVigil-{VERSION}-linux-x64"
 ELF64_AMD64 = b"\x7fELF\x02\x01" + b"\0" * 12 + b"\x3e\x00" + b"\0" * 44
+METADATA = "usr/share/metainfo/com.morozhenko.cfvigil.metainfo.xml"
+METADATA_BYTES = (ROOT / "apps/desktop/src-tauri/metainfo/com.morozhenko.cfvigil.metainfo.xml").read_bytes()
 PAYLOAD = {
+    METADATA: (METADATA_BYTES, 0o644),
     "usr/bin/cfvigil": (ELF64_AMD64 + b"application", 0o755),
     subject.PLUGIN_PATH: (ELF64_AMD64[:16] + b"\x03\x00" + ELF64_AMD64[18:] + b"plugin", 0o644),
     "usr/share/applications/CFVigil.desktop": (b"[Desktop Entry]\nName=CFVigil\nExec=cfvigil\nIcon=cfvigil\n", 0o644),

@@ -8,6 +8,10 @@ The release version is consistent across the Rust package, its lockfile and the 
 
 Release files are grouped by **platform only**. Linux's flat APT index and signed metadata live next to its DEB. A small `latest.json` document points download clients to the approved immutable files instead of maintaining second copies with `latest` filenames. The optional addition of another desktop platform follows the same principle.
 
+## Native AppStream metadata
+
+Ship one upstream `com.morozhenko.cfvigil.metainfo.xml` for native software-center discovery with the next DEB/AppImage candidate. Preserve the existing application identity, `CFVigil.desktop`, executable and truthful tray-led read-only functionality. A release version bump must update the corresponding AppStream release entry. Validate the component offline, compare actual bundle bytes without executing the AppImage, and propagate the exact metadata and mode to the derived TAR.GZ/RPM and eligible downstream recipes. Existing published bytes and legacy archive verification remain unchanged; no Flathub manifest, store submission, new supported platform, or Snap runtime acceptance is implied.
+
 ## Additional Linux format candidates
 
 The existing marker-gated development package job builds DEB and AppImage

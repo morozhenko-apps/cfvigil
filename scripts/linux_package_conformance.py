@@ -5,13 +5,113 @@ vendored byte-for-byte, together with its offline conformance tests.
 """
 from __future__ import annotations
 
+import os
+import signal
 import stat
+import struct
 import subprocess
 import tarfile
+from xml.etree import ElementTree
 from pathlib import Path
 
 
 MAX_MEMBERS = 64
+
+
+# The project owns these stable native component identities; these are not
+# provider submission or application-ID migration decisions.
+APPSTREAM_PROFILES = {
+    "RepoTicker": ("com.morozhenko.repoticker", "repoticker.desktop", "repoticker"),
+    "CFVigil": ("com.morozhenko.cfvigil", "CFVigil.desktop", "cfvigil"),
+}
+MAX_APPSTREAM_BYTES = 64 * 1024
+
+
+def appstream_path(product: str) -> str:
+    if product not in APPSTREAM_PROFILES:
+        raise ValueError("Unsupported AppStream product")
+    return f"usr/share/metainfo/{APPSTREAM_PROFILES[product][0]}.metainfo.xml"
+
+
+def verify_appstream(data: bytes, product: str) -> None:
+    """Check bounded upstream native metadata against its exact package IDs."""
+    if product not in APPSTREAM_PROFILES or not 0 < len(data) <= MAX_APPSTREAM_BYTES:
+        raise ValueError("Invalid AppStream input")
+    try:
+        text = data.decode("utf-8")
+        if "<!DOCTYPE" in text.upper() or "<!ENTITY" in text.upper():
+            raise ValueError("DTD/entity definitions are not admitted")
+        root = ElementTree.fromstring(text)
+    except (UnicodeError, ElementTree.ParseError) as error:
+        raise ValueError("Invalid AppStream XML") from error
+    component, desktop, binary = APPSTREAM_PROFILES[product]
+    if (root.tag != "component" or root.attrib != {"type": "desktop-application"}
+            or [e.text for e in root.findall("id")] != [component]
+            or [e.text for e in root.findall("project_license")] != ["Apache-2.0"]
+            or [(e.attrib, e.text) for e in root.findall("launchable")]
+               != [({"type": "desktop-id"}, desktop)]
+            or [e.text for e in root.findall("provides/binary")] != [binary]):
+        raise ValueError("AppStream identity differs from native package")
+
+
+def appimage_squashfs_offset(path: Path) -> int:
+    """Find the squashfs image in the supported x86-64 type-two AppImage."""
+    if path.is_symlink() or not path.is_file():
+        raise ValueError("Invalid AppImage file")
+    with path.open("rb") as stream:
+        header = stream.read(64)
+        if (len(header) != 64 or header[:6] != b"\x7fELF\x02\x01"
+                or header[8:11] != b"AI\x02" or header[18:20] != b"\x3e\x00"):
+            raise ValueError("Unsupported AppImage header")
+        sections = struct.unpack_from("<Q", header, 40)[0]
+        entry_size, count = struct.unpack_from("<HH", header, 58)
+        if sections < 64 or entry_size != 64 or count == 0:
+            raise ValueError("Invalid AppImage section table")
+        offset = sections + entry_size * count
+        if offset > path.stat().st_size - 4:
+            raise ValueError("AppImage filesystem outside file")
+        stream.seek(offset)
+        if stream.read(4) != b"hsqs":
+            raise ValueError("AppImage squashfs header missing")
+    return offset
+
+
+def verify_appimage_metadata(image: Path, product: str, expected: bytes) -> None:
+    """Read exact metadata from a native AppImage without executing its runtime."""
+    verify_appstream(expected, product)
+    offset = appimage_squashfs_offset(image)
+    command = ["timeout", "--kill-after=5s", "30s", "unsquashfs", "-offset", str(offset), "-cat", str(image), appstream_path(product)]
+    with subprocess.Popen(command, stdout=subprocess.PIPE, stderr=subprocess.DEVNULL,
+                          start_new_session=True) as process:
+        try:
+            assert process.stdout is not None
+            data = process.stdout.read(MAX_APPSTREAM_BYTES + 1)
+            if data != expected:
+                raise ValueError("AppImage metadata differs from reviewed source")
+            if process.wait(timeout=5):
+                raise ValueError("AppImage metadata readback failed")
+        except BaseException:
+            if process.poll() is None:
+                # This subprocess owns its new process group; reap the bounded
+                # decompressor as well as its timeout wrapper on refusal.
+                try:
+                    os.killpg(process.pid, signal.SIGKILL)
+                except ProcessLookupError:
+                    pass
+                process.wait()
+            raise
+
+
+def add_appstream_spec(template: str, product: str) -> str:
+    """Add only the fixed regular metadata asset to a reviewed native spec."""
+    name = appstream_path(product)
+    desktop = APPSTREAM_PROFILES[product][1]
+    install = f"install -Dm644 usr/share/applications/{desktop} %{{buildroot}}/usr/share/applications/{desktop}\n"
+    entry = f"/usr/share/applications/{desktop}\n"
+    if template.count(install) != 1 or template.splitlines().count(entry.rstrip()) != 1 or name in template:
+        raise ValueError("Unexpected AppStream spec anchors")
+    template = template.replace(install, install + f"install -Dm644 {name} %{{buildroot}}/{name}\n")
+    return template.replace("\n" + entry, "\n" + entry + f"/{name}\n")
 
 
 def read_deb_payload(deb: Path, modes: dict[str, int], max_bytes: int) -> dict[str, bytes]:

@@ -56,6 +56,11 @@ inside() {
   printf '%s\n' 'synthetic user-data sentinel' > "$sentinel"
   data_hash=$(sha256sum "$sentinel" | cut -d ' ' -f1)
   dpkg-deb -x "$candidate" "$scratch/expected"
+  local metadata="/usr/share/metainfo/$app_id.metainfo.xml"
+  if [[ -f "$scratch/expected$metadata" && ! -L "$scratch/expected$metadata" ]]; then
+    [[ ! -e "$metadata" && ! -L "$metadata" ]] || refuse 'preexisting metadata file'
+    files+=("$metadata")
+  fi
   export DEBIAN_FRONTEND=noninteractive
   apt-get update
   install_file() { apt-get -y --no-install-recommends install "$1"; }

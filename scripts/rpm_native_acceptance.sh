@@ -41,6 +41,10 @@ inside() {
   printf 'Native transaction: %s %s\n' "$ID" "${VERSION_ID:-rolling}"
   local expected="$package|$version|1|x86_64" fmt='%{NAME}|%{VERSION}|%{RELEASE}|%{ARCH}'
   [[ $(rpm -qp --qf "$fmt" "$file") == "$expected" ]] || refuse 'wrong RPM identity'
+  local metadata="/usr/share/metainfo/com.morozhenko.$binary.metainfo.xml"
+  local inventory
+  inventory=$(rpm -qpl "$file") || refuse 'candidate inventory unavailable'
+  if grep -Fxq "$metadata" <<< "$inventory"; then files+=("$metadata"); fi
   if rpm -q "$package" >/dev/null 2>&1; then refuse 'package already installed'; fi
   local f
   for f in "${files[@]}"; do [[ ! -e "$f" && ! -L "$f" ]] || refuse 'preexisting product file'; done

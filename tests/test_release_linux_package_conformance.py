@@ -7,6 +7,7 @@ import sys
 import tarfile
 import tempfile
 import unittest
+import struct
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1] / "scripts"))
 import linux_package_conformance as subject
@@ -34,6 +35,31 @@ def cpio_members():
 
 def cpio(members):
     return b"".join(cpio_member(*item) for item in members) + cpio_member("TRAILER!!!", b"", 0)
+
+
+from linux_package_conformance import appimage_squashfs_offset
+
+class AppImageOffsetTests(unittest.TestCase):
+    def test_given_exact_header_when_read_then_squashfs_offset_is_validated(self):
+        header = bytearray(64)
+        header[:6] = b"\x7fELF\x02\x01"
+        header[8:11] = b"AI\x02"
+        header[18:20] = b"\x3e\x00"
+        struct.pack_into("<Q", header, 40, 64)
+        struct.pack_into("<HH", header, 58, 64, 1)
+        with tempfile.TemporaryDirectory() as temp:
+            image = Path(temp) / "fixture.AppImage"
+            image.write_bytes(header + bytes(64) + b"hsqs")
+            self.assertEqual(appimage_squashfs_offset(image), 128)
+            for index in (0, 4, 8, 18, 40, 58, 60):
+                with self.subTest(index=index):
+                    invalid = bytearray(header); invalid[index] ^= 0xff
+                    image.write_bytes(invalid + bytes(64) + b"hsqs")
+                    with self.assertRaises(ValueError):
+                        appimage_squashfs_offset(image)
+            image.write_bytes(header + bytes(64) + b"bad!")
+            with self.assertRaises(ValueError):
+                appimage_squashfs_offset(image)
 
 
 class SharedLinuxPackageConformance(unittest.TestCase):
