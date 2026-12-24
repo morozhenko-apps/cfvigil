@@ -38,6 +38,23 @@ APT consumes a flat `./` repository with `Packages`, `Packages.gz`, a signed `In
 
 The signing workflow imports only an appropriate signing subkey, not a full private primary key. Private key provisioning, account credentials and emergency rotation procedures belong in the owner's private operational records, **not in this public repository**.
 
+## Confined Snap credential pilot
+
+A separate Linux-only `snap-portal` build feature uses libsecret (minimum
+system version 0.20.5) with the per-application Secret portal. Build it only
+for a strictly confined Snap; the standard DEB, AppImage and Windows
+credential integrations and identities stay unchanged. The Snap launcher
+must select the encrypted file backend, keep its data in the Snap's
+revision-independent private data directory, and reject libsecret test
+overrides. The Snap needs the desktop portal interface, not unrestricted
+password-manager access. Missing or unavailable portal storage remains an
+explicit credential error; no plaintext or host keyring fallback and no
+automatic migration of native credentials. A user connects afresh inside
+the Snap. Confirm writes and removal by readback and preserve the existing
+fail-closed account switch. This feature is not an enabled delivery target:
+source checks are separate from an actual confined build, portal isolation,
+upgrade, removal, and store acceptance.
+
 ## Publication boundaries
 
 The normal release workflow runs only for the exact approved version tag on the reviewed main branch, within a protected approval environment. Candidates do not publish anything.

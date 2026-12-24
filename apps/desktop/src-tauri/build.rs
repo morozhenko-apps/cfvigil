@@ -77,6 +77,9 @@ fn compile_wayland_bridge() {
 }
 
 fn main() {
+    if env::var_os("CARGO_FEATURE_SNAP_PORTAL").is_some() {
+        execute("pkg-config", &["--atleast-version=0.20.5", "libsecret-1"]);
+    }
     if env::var("CARGO_CFG_TARGET_OS").as_deref() == Ok("linux") {
         compile_wayland_bridge();
     }
