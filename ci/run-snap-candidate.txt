@@ -1,0 +1,1 @@
+Build and verify the isolated confined Snap candidate; no installation or publication.
