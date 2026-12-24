@@ -53,7 +53,21 @@ automatic migration of native credentials. A user connects afresh inside
 the Snap. Confirm writes and removal by readback and preserve the existing
 fail-closed account switch. This feature is not an enabled delivery target:
 source checks are separate from an actual confined build, portal isolation,
-upgrade, removal, and store acceptance.
+upgrade, removal, and store acceptance. An isolated Ubuntu 24.04 candidate
+workflow builds the locked desktop source with `snap-portal`, stages only the
+verified x86_64 executable and approved app assets, and packs a strictly
+confined core24 development Snap. The candidate version comes from the same
+checked Cargo/Tauri metadata. The packer verifies the final metadata,
+permitted interfaces and exact staged bytes before producing a one-day
+unsigned package/checksum artifact. No store credentials, upload or release
+manifest are involved. The launcher scopes HOME and XDG configuration to
+the revision user directory so the existing opt-in login registration creates
+the `CFVigil.desktop` file consumed by snapd; snapd starts the confined
+command wrapper, never the unconfined binary. Credential data stays in the
+revision-independent private directory. Verify login registration, tray,
+portal isolation and installed lifecycle on a disposable desktop before
+enabling delivery. Revert the candidate recipe, workflow and launcher changes
+independently of existing native formats.
 
 ## Publication boundaries
 
