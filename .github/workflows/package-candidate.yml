@@ -90,6 +90,27 @@ jobs:
           set -euo pipefail
           VERSION="$(node scripts/candidate-version.mjs --check)"
           bash scripts/rpm_native_acceptance.sh cf-vigil "$VERSION" "$CANDIDATE_OUT"
+      - name: Verify local COPR, OBS and AUR channel recipes
+        shell: bash
+        env:
+          CANDIDATE_OUT: ${{ runner.temp }}/cfvigil-candidate
+        run: |
+          set -euo pipefail
+          VERSION="$(node scripts/candidate-version.mjs --check)"
+          python3 scripts/verify_linux_channel_recipes.py \
+            --product CFVigil --version "$VERSION" --commit "$GITHUB_SHA" \
+            --archive "$CANDIDATE_OUT/CFVigil-${VERSION}-linux-x64.tar.gz" \
+            --template packaging/rpm/cf-vigil.spec --work-root "$RUNNER_TEMP"
+      - name: Native Arch AUR package transaction acceptance
+        shell: bash
+        env:
+          CANDIDATE_OUT: ${{ runner.temp }}/cfvigil-candidate
+        run: |
+          set -euo pipefail
+          VERSION="$(node scripts/candidate-version.mjs --check)"
+          python3 scripts/aur_native_acceptance.py \
+            --product CFVigil --version "$VERSION" --commit "$GITHUB_SHA" \
+            --archive "$CANDIDATE_OUT/CFVigil-${VERSION}-linux-x64.tar.gz"
       - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # actions/upload-artifact@v7.0.2
         if: ${{ !cancelled() && steps.package_integrity.outcome == 'success' }}
         with:
