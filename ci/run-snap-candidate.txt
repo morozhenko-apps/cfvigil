@@ -1,1 +1,3 @@
 Build and verify the isolated confined Snap candidate; no installation or publication.
+
+Revalidate the exact GNOME extension font configure hook and confined package payload.
