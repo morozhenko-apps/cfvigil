@@ -38,6 +38,8 @@ its contract independently; existing DEB/AppImage and APT delivery are retained.
 
 The shared native RPM transaction gate uses the official Fedora 45 Linux amd64 image pinned by manifest digest. The old immutable image became unavailable before the transaction could start; the replacement official manifest and config identity were independently verified. Keep the existing Fedora major, signatures, RPM checks and separate Tumbleweed gate. This is a runner prerequisite repair, not proof of package installation. See [Security's distribution plan](https://github.com/morozhenko-apps/security/blob/dev/plans/DISTRIBUTION.md).
 
+The same admitted archive and checksum feed local COPR and OBS source-RPM recipes and the AUR package recipe. Validate the real source RPM and exact source inventory, the AUR package staging, and the isolated native Arch install, reinstall, ownership and removal. The common recipe readers retain historical archive compatibility and propagate the current upstream AppStream bytes exactly. Recipe verification is offline/prepublication; no provider credentials, submission or release pointer changes are introduced. Revert the candidate recipe gates independently of the established DEB/AppImage and APT delivery.
+
 ## Signed Linux repository
 
 APT consumes a flat `./` repository with `Packages`, `Packages.gz`, a signed `InRelease` and a public keyring. The indexes must reference exactly the validated DEB. Their SHA-256 entries, gzip contents, package identity, architecture and binary checksums must be consistent. Missing metadata, mismatched signatures or package identity failures stop publication; signature enforcement is never bypassed.
