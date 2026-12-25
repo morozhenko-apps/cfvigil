@@ -44,7 +44,11 @@ export function validateR2Receipt(receipt) {
       "linux/cfvigil_" + version + "_amd64.deb",
       "linux/cfvigil_" + version + "_amd64.deb.sha256",
       "linux/CFVigil-" + version + "-linux-x64.AppImage",
-      "linux/CFVigil-" + version + "-linux-x64.AppImage.sha256"
+      "linux/CFVigil-" + version + "-linux-x64.AppImage.sha256",
+      "linux/CFVigil-" + version + "-linux-x64.tar.gz",
+      "linux/CFVigil-" + version + "-linux-x64.tar.gz.sha256",
+      "linux/cf-vigil-" + version + "-1.x86_64.rpm",
+      "linux/cf-vigil-" + version + "-1.x86_64.rpm.sha256"
     ],
     "cfvigil-release-windows": [
       "windows/CFVigil-Setup-" + version + "-win-x64.exe",
