@@ -31,6 +31,7 @@ MIMES = {
     ".AppImage": "application/octet-stream",
     ".exe": "application/octet-stream",
     ".gz": "application/gzip",
+    ".rpm": "application/x-rpm",
     ".gpg": "application/pgp-keys",
     ".sha256": "text/plain",
     ".json": "application/json",
@@ -57,7 +58,8 @@ def safe_file(path):
 def platform_files(release, platform, version, commit):
     names = {
         "linux": [f"cfvigil_{version}_amd64.deb",
-                  f"CFVigil-{version}-linux-x64.AppImage"],
+                  f"CFVigil-{version}-linux-x64.AppImage",
+                  f"CFVigil-{version}-linux-x64.tar.gz", f"cf-vigil-{version}-1.x86_64.rpm"],
         "windows": [f"CFVigil-Setup-{version}-win-x64.exe"],
     }
     folder = release / platform
@@ -275,6 +277,8 @@ def latest_manifest(immutable, version, commit):
         ("linux", "deb", f"linux/cfvigil_{version}_amd64.deb"),
         ("linux", "appimage", f"linux/CFVigil-{version}-linux-x64.AppImage"),
         ("windows", "nsis", f"windows/CFVigil-Setup-{version}-win-x64.exe"),
+        ("linux", "tar.gz", f"linux/CFVigil-{version}-linux-x64.tar.gz"),
+        ("linux", "rpm", f"linux/cf-vigil-{version}-1.x86_64.rpm"),
     ):
         file = immutable[key]
         files.append({"platform": platform, "arch": "x64", "flavor": "desktop", "format": format_,
@@ -282,7 +286,8 @@ def latest_manifest(immutable, version, commit):
     value = {"schema": 2, "product": "CFVigil", "version": version, "tag": "v" + version,
              "commit": commit, "revision": None, "published_at": None, "release_notes": None, "files": files}
     parse_public_manifest((json.dumps(value, indent=2, sort_keys=True) + "\n").encode(),
-                          "CFVigil", enabled_optional=[])
+                          "CFVigil", enabled_optional=[("linux", "x64", "desktop", "tar.gz"),
+                                                       ("linux", "x64", "desktop", "rpm")])
     return value
 
 
@@ -420,7 +425,11 @@ def current_pointer(client, snapshot):
             raise ValueError("Oversized existing latest pointer")
     row = json.loads(data, object_pairs_hook=unique_pointer_fields)
     if isinstance(row, dict) and row.get("schema") == 2:
-        return parse_public_manifest(bytes(data), "CFVigil", enabled_optional=[])
+        current = parse_public_manifest(bytes(data), "CFVigil")
+        formats = {item["format"] for item in current["files"]} & {"tar.gz", "rpm"}
+        if formats not in (set(), {"tar.gz", "rpm"}):
+            raise ValueError("Invalid existing optional release inventory")
+        return current
     if (not isinstance(row, dict) or set(row) != {"schema", "product", "version", "tag", "commit", "files"}
             or type(row.get("schema")) is not int or row["schema"] != 1
             or row.get("product") != "CFVigil"

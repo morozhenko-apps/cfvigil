@@ -22,7 +22,8 @@ class ReleaseTransportTests(unittest.TestCase):
         self.notes = self.root / "notes.json"
         self.notes.write_text(json.dumps({"version": VERSION, "notes": "Improved download integrity."}))
         names = {
-            "linux": [f"cfvigil_{VERSION}_amd64.deb", f"CFVigil-{VERSION}-linux-x64.AppImage"],
+            "linux": [f"cfvigil_{VERSION}_amd64.deb", f"CFVigil-{VERSION}-linux-x64.AppImage",
+                      f"CFVigil-{VERSION}-linux-x64.tar.gz", f"cf-vigil-{VERSION}-1.x86_64.rpm"],
             "windows": [f"CFVigil-Setup-{VERSION}-win-x64.exe"],
         }
         for platform, packages in names.items():
@@ -54,7 +55,7 @@ class ReleaseTransportTests(unittest.TestCase):
         self.assertEqual(state["selected_targets"], ["linux", "windows"])
         self.assertEqual(state["disabled_targets"], [])
         self.assertEqual(state["notes"], {"en": "Improved download integrity."})
-        self.assertEqual(len(state["platforms"]["linux"]["files"]), 5)
+        self.assertEqual(len(state["platforms"]["linux"]["files"]), 9)
         self.assertEqual(len(state["platforms"]["windows"]["files"]), 3)
         self.assertEqual(set(state["destinations"]), {"r2", "github-release"})
         write_manifest(self.manifest, state)

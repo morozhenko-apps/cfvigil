@@ -135,7 +135,12 @@ class RpmWorkflowContract(unittest.TestCase):
         self.assertLess(rpm, verify)
         self.assertIn('cfvigil-candidate/cf-vigil-*-1.x86_64.rpm.sha256', workflow)
         self.assertIn("python3-pil rpm", workflow)
-        self.assertNotIn("linux_rpm.py", release)
+        self.assertIn("scripts/linux_rpm.py", release)
+        self.assertIn("scripts/finalize_linux_candidate.py", release)
+        self.assertLess(release.index("scripts/linux_rpm.py"),release.index("scripts/finalize_linux_candidate.py"))
+        self.assertLess(release.index("scripts/finalize_linux_candidate.py"),release.index("scripts/rpm_native_acceptance.sh"))
+        self.assertLess(release.index("scripts/rpm_native_acceptance.sh"),release.index("actions/upload-artifact"))
+        self.assertIn("-1.x86_64.rpm.sha256",release)
 
     def test_recipe_retains_auto_dependencies_without_scriptlets(self):
         spec = (ROOT / "packaging/rpm/cf-vigil.spec").read_text()

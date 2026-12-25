@@ -187,7 +187,9 @@ class LinuxArchiveContract(unittest.TestCase):
         self.assertLess(archive, verify)
         self.assertIn("cfvigil-candidate/CFVigil-*-linux-x64.tar.gz.sha256", candidate)
         self.assertNotIn("r2_release.py", candidate)
-        self.assertNotIn("linux_archive.py", release)
+        self.assertIn("scripts/linux_archive.py", release)
+        self.assertIn("-linux-x64.tar.gz.sha256", release)
+        self.assertLess(release.index("scripts/linux_archive.py"),release.index("scripts/linux_rpm.py"))
 
 
 if __name__ == "__main__":
