@@ -7,6 +7,7 @@ from pathlib import Path
 import tempfile
 import unittest
 import sys
+import subprocess
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1] / "scripts"))
 
@@ -99,7 +100,7 @@ class ProductWorkflowContract(unittest.TestCase):
         workflow = yaml.load((root / '.github/workflows/copr-release.yml').read_text(), Loader=yaml.BaseLoader)
         self.assertEqual(set(workflow['on']), {'workflow_dispatch'})
         self.assertEqual(workflow['permissions'], {'contents':'read','actions':'read'})
-        self.assertEqual(set(workflow['jobs']), {'prepare','submit-first','status'})
+        self.assertEqual(set(workflow['jobs']), {'prepare','submit-first','status','verify-published'})
         job = workflow['jobs']['prepare']
         self.assertNotIn('environment', job)
         self.assertNotIn('secrets.', str(job))
@@ -116,7 +117,7 @@ class ProductWorkflowContract(unittest.TestCase):
         self.assertEqual(len(upload['path'].splitlines()), 3)
         submit = workflow['jobs']['submit-first']
         self.assertEqual(submit['environment'], 'copr-release')
-        for required in ('inputs.submit_first', "refs/heads/main", 'vars.COPR_SUBMISSION_ENABLED'):
+        for required in ('inputs.submit_first', "refs/heads/main", 'vars.COPR_SUBMISSION_ENABLED', 'github.run_attempt == 1', "inputs.verify_build_id == ''"):
             self.assertIn(required, submit['if'])
         self.assertEqual(workflow['on']['workflow_dispatch']['inputs']['submit_first']['default'], 'false')
         self.assertIn('needs.prepare.outputs.artifact_id', str(submit))
@@ -125,3 +126,40 @@ class ProductWorkflowContract(unittest.TestCase):
         self.assertIn('COPR_LOGIN', str(submit));self.assertIn('COPR_TOKEN', str(submit))
         self.assertIn('scripts/copr_first_provider.py status', str(workflow['jobs']['status']))
         self.assertIn('COPR first submission is not enabled', str(job))
+
+    def test_given_acceptance_mode_when_workflow_parsed_then_read_only_exact_signed_transaction(self):
+        import yaml
+        root = Path(__file__).resolve().parents[1]
+        workflow = yaml.load((root / '.github/workflows/copr-release.yml').read_text(), Loader=yaml.BaseLoader)
+        gate = workflow['jobs']['verify-published']
+        self.assertIn("inputs.verify_build_id != ''",gate['if'])
+        self.assertNotIn('environment',gate)
+        self.assertNotIn('secrets.',str(gate))
+        self.assertNotIn('first-submit',str(gate))
+        self.assertIn('"$SUBMIT_FIRST" == false',str(gate))
+        source = next(step for step in gate["steps"] if "verify-source" in step.get("run",""))
+        self.assertIn('--expected-sha "$SRPM_SHA"',source["run"])
+        self.assertEqual(source["env"]["SRPM_SHA"], "${{ inputs.verify_srpm_sha256 }}")
+        native = next(step for step in gate["steps"] if "copr_native_acceptance.sh" in step.get("run",""))
+        self.assertEqual(native["env"]["RPM_SHA"], "${{ inputs.verify_rpm_sha256 }}")
+        self.assertEqual(native["env"]["KEY_FINGERPRINT"], "${{ inputs.verify_key_fingerprint }}")
+        self.assertNotIn("SRPM_SHA",native["env"])
+        script_path = root / 'scripts/copr_native_acceptance.sh'
+        result = subprocess.run(["bash","-n",str(script_path)],capture_output=True)
+        self.assertEqual(result.returncode,0,result.stderr.decode())
+        script = script_path.read_text()
+        self.assertIn("gpgcheck=1",script)
+        self.assertNotIn("gpgcheck=0",script)
+        self.assertNotIn("--nogpgcheck",script)
+        self.assertIn("--checksig --verbose",script)
+        self.assertIn('--setopt="system_cachedir=$work/cache"',script)
+        self.assertIn('install --from-repo="$repo"',script)
+        self.assertIn('reinstall --from-repo="$repo"',script)
+        self.assertIn('source_name="cf-vigil-$version-$release.src.rpm"',script)
+        self.assertIn("rpm -V",script)
+        self.assertIn("ldd -r",script)
+        self.assertIn("/usr/lib/CFVigil/gstreamer-1.0/libgsttauriasset.so",script)
+        self.assertIn("/usr/share/metainfo/com.morozhenko.cfvigil.metainfo.xml",script)
+        self.assertIn('product file left after removal',script)
+        self.assertIn('synthetic data lost',script)
+        self.assertIn("no GUI or device acceptance",script)
