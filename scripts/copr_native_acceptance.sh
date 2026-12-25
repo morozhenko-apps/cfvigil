@@ -7,13 +7,6 @@ valid_identity() {
   [[ "$1" =~ ^(0|[1-9][0-9]*)\.(0|[1-9][0-9]*)\.(0|[1-9][0-9]*)$ && ${#1} -le 32 &&
      "$2" =~ ^[0-9a-f]{64}$ && "$3" =~ ^[0-9A-F]{40}$ ]]
 }
-fetch_exact() {
-  local url=$1 output=$2 maximum=$3 status
-  [[ ! -e "$output" && ! -L "$output" ]] || refuse 'download target already exists'
-  status=$(curl -fsS --proto '=https' --max-time 120 --max-filesize "$maximum" \
-    --output "$output" --write-out '%{http_code}' "$url") || refuse 'public download failed'
-  [[ "$status" == 200 && -s "$output" ]] || refuse 'public download was not HTTP 200'
-}
 check_cached_rpm() {
   local cache=$1 name=$2 sha=$3
   local -a rpms
@@ -28,7 +21,7 @@ inside() {
   valid_identity "$version" "$sha" "$fpr" || refuse 'bad identity'
   source /etc/os-release
   [[ "$ID" == fedora && "$VERSION_ID" == 45 && "$(uname -m)" == x86_64 ]] || refuse 'unexpected Fedora ABI'
-  dnf -y --setopt=install_weak_deps=False install curl gnupg2 findutils
+  dnf -y --setopt=install_weak_deps=False install python3 gnupg2 findutils
   local base='https://download.copr.fedorainfracloud.org/results/morozhenko/cfvigil'
   local release='1.copr.fc45' repo='cfvigil-copr-verified'
   local package='cf-vigil' name="cf-vigil-$version-$release.x86_64"
@@ -43,12 +36,12 @@ inside() {
   printf -v cleanup_command 'rm -rf -- %q; rm -f -- %q' "$work" "$repo_file"
   trap "$cleanup_command" EXIT
   mkdir -m 700 "$work/gnupg" "$work/rpmdb" "$work/cache" "$work/data"
-  fetch_exact "$base/pubkey.gpg" "$work/pubkey.gpg" 1048576
+  python3 /copr-download.py key --version "$version" --output "$work/pubkey.gpg"
   local actual
   actual=$(GNUPGHOME="$work/gnupg" gpg --batch --show-keys --with-colons "$work/pubkey.gpg" | awk -F: '$1=="fpr"{print $10}')
   [[ "$actual" == "$fpr" ]] || refuse 'unexpected signing key fingerprint'
   rpmkeys --import "$work/pubkey.gpg"
-  fetch_exact "$url" "$work/package.rpm" 367001600
+  python3 /copr-download.py rpm --version "$version" --sha256 "$sha" --output "$work/package.rpm"
   printf '%s  %s\n' "$sha" "$work/package.rpm" | sha256sum --check --status || refuse 'published package digest mismatch'
   local expected="$package|0|$version|$release|x86_64|$source_name"
   local fmt='%{NAME}|%{EPOCHNUM}|%{VERSION}|%{RELEASE}|%{ARCH}|%{SOURCERPM}'
@@ -123,9 +116,12 @@ valid_identity "$1" "$2" "$3" || refuse 'bad identity'
 [[ ${GITHUB_RUN_ID:-} =~ ^[0-9]+$ && ${GITHUB_RUN_ATTEMPT:-} =~ ^[0-9]+$ ]] || refuse 'missing run identity'
 owner="$GITHUB_RUN_ID-$GITHUB_RUN_ATTEMPT"; name="copr-acceptance-$owner"
 script=$(realpath "$0")
+helper="$(dirname "$script")/copr_public_download.py"
+[[ -f "$helper" && ! -L "$helper" ]] || refuse 'missing exact public download verifier'
 if ! timeout --signal=TERM --kill-after=30s 25m docker run --rm --platform linux/amd64 --name "$name" \
     --security-opt=no-new-privileges --label "org.copr-acceptance.owner=$owner" \
     --mount "type=bind,source=$script,target=/acceptance.sh,readonly" \
+    --mount "type=bind,source=$helper,target=/copr-download.py,readonly" \
     --entrypoint /bin/bash "$FEDORA" /acceptance.sh --inside "$@"; then
   if docker container inspect "$name" >/dev/null 2>&1; then
     [[ $(docker container inspect --format '{{ index .Config.Labels "org.copr-acceptance.owner" }}' "$name") == "$owner" ]] || refuse 'unexpected container ownership'
