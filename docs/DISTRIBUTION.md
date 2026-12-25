@@ -243,6 +243,23 @@ An ambiguous submission is never retried automatically. The independent
 read-only status step reports missing, pending, failed, built-unverified or
 unknown; this is not repository visibility. COPR is not an enabled public
 channel until provider repository readback and native acceptance succeed.
+The protected submission reports the SHA-256 of the exact admitted SRPM
+bytes together with the official release run and provider build ID. Preserve
+that independently observed checksum for the separate read-only acceptance
+run: rebuilding the source RPM later is not a substitute. Admit only the
+same successful official tag release, exact succeeded provider build and
+public provider source URL; verify the uploaded SRPM bytes against that
+submission checksum. Verify the rebuilt repository RPM SHA-256 independently
+from COPR and check the exact public signing-key fingerprint: the canonical
+R2 binary RPM digest is not the COPR digest. In an isolated Fedora 45
+container, verify signature, NEVRA and source identity, install and reinstall
+the exact signed bytes via the specific DNF repository, check all owned files,
+runtime loaders and removal, and retain synthetic owner data. No provider
+credentials or writes are needed for acceptance; the check does not establish
+GUI, previous-version upgrade or real-device acceptance. Fail closed if
+provider state, package location, signing key or exact transaction bytes
+cannot be verified.
+
 Later automatic dispatch and version updates require the verified first
 submission and explicit version-reconciliation contract. Expect and reconcile each
 enabled store independently against its actual version; a missing workflow,

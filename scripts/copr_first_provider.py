@@ -17,7 +17,7 @@ import urllib.parse
 import urllib.request
 import uuid
 
-from copr_release_admission import NoRedirect, admit, require
+from copr_release_admission import NoRedirect, admit, require, read_pointer, read_api
 from public_release_manifest import version_parts, unique_pairs
 from rpm_channel_recipe import PROFILES, read_bounded, MAX_SPEC
 from verify_linux_channel_recipes import MAX_SOURCE_PACKAGE
@@ -139,6 +139,33 @@ def check_prepared(product, repository, run_id, directory, expected_sha, templat
     return manifest["version"], name, data
 
 
+def no_prior_writer(repository, run_id, *, api=read_api):
+    require(re.fullmatch(r"[1-9][0-9]{0,15}", run_id), "writer-run")
+    endpoint = f"repos/{repository}/actions/workflows/copr-release.yml/runs?event=workflow_dispatch&per_page=100"
+    seen = set()
+    for page in range(1, 11):
+        reply = api(f"{endpoint}&page={page}")
+        rows = reply.get("workflow_runs")
+        require(isinstance(rows, list) and len(rows) <= 100 and type(reply.get("total_count")) is int
+                and 0 <= reply["total_count"] <= 1000, "writer-inventory")
+        for row in rows:
+            rid = row.get("id")
+            require(type(rid) is int and rid > 0 and rid not in seen, "writer-inventory")
+            seen.add(rid)
+            if rid == int(run_id):
+                continue
+            jobs = api(f"repos/{repository}/actions/runs/{rid}/jobs?filter=all&per_page=100")
+            items = jobs.get("jobs")
+            require(isinstance(items, list) and jobs.get("total_count") == len(items) <= 100, "writer-jobs")
+            # Refuse prior possible dispatch, including still-running and rerun attempts.
+            require(not any(j.get("name") == "Submit first verified SRPM (not publication)"
+                            and j.get("conclusion") != "skipped" for j in items), "writer-already-started")
+        if len(rows) < 100:
+            require(int(run_id) in seen and len(seen) == reply["total_count"], "writer-inventory")
+            return
+    raise ValueError("writer-inventory")
+
+
 def multipart(product, filename, data):
     boundary = "copr-"+uuid.uuid4().hex
     payload = project_query(product) | {"project_dirname": PROJECTS[product],
@@ -175,12 +202,53 @@ def first_submit(product, version, filename, data, login, token, *, request=requ
     readback = build_identity(request(f"/build/{created['id']}"), product)
     require(readback["id"] == created["id"], "provider-build-readback")
     source = readback.get("source_package") or {}
-    if source.get("name") or source.get("version"):
-        require(source.get("name") == PROFILES[product][0] and source.get("version") == version+"-1.copr", "provider-source-readback")
+    # During import COPR can expose the source name and version separately.
+    # Every available field must agree; absence is never publication proof.
+    require(isinstance(source, dict), "provider-source-readback")
+    for field, expected in (("name", PROFILES[product][0]), ("version", version+"-1.copr")):
+        require(source.get(field) in (None, "", expected), "provider-source-readback")
     provider_state = readback["state"]
     if provider_state not in PENDING | FAILED | {"succeeded"}:
         provider_state = "unknown"
     return {"state": "submitted_not_verified", "version": version, "build_id": created["id"], "provider_state": provider_state}
+
+
+def verify_source_upload(product, version, build_id, expected_sha, *, request=request_json,
+                         open_source=None):
+    version_parts(version)
+    require(type(build_id) is int and build_id > 0 and
+            re.fullmatch(r"[a-f0-9]{64}", expected_sha), "provider-verify-input")
+    project_read(product, request)
+    result = release_status(product, version, list_builds(product, request))
+    require(result == {"state": "built_unverified", "version": version, "build_id": build_id},
+            "provider-build-not-succeeded")
+    row = build_identity(request(f"/build/{build_id}"), product)
+    package = PROFILES[product][0]
+    source = row.get("source_package")
+    expected_url = ("https://download.copr.fedorainfracloud.org/results/"
+                    f"{OWNER}/{PROJECTS[product]}/srpm-builds/{build_id}/"
+                    f"{package}-{version}-1.copr.src.rpm")
+    require(row["id"] == build_id and row["state"] == "succeeded" and
+            isinstance(source, dict) and source.get("name") == package and
+            source.get("version") == version+"-1.copr" and source.get("url") == expected_url,
+            "provider-source-identity")
+    if open_source is None:
+        def open_source(url):
+            opener = urllib.request.build_opener(urllib.request.ProxyHandler({}), NoRedirect())
+            return opener.open(urllib.request.Request(url, headers={
+                "User-Agent": "COPR-ReleaseVerifier/1.0", "Accept-Encoding": "identity"}), timeout=60)
+    digest = hashlib.sha256()
+    count = 0
+    with open_source(expected_url) as response:
+        require(response.status == 200 and response.geturl() == expected_url and
+                response.headers.get("Content-Encoding", "identity").lower() == "identity",
+                "provider-source-response")
+        while data := response.read(1024 * 1024):
+            count += len(data)
+            require(count <= MAX_SOURCE_PACKAGE, "provider-source-size")
+            digest.update(data)
+    require(count > 0 and digest.hexdigest() == expected_sha, "provider-source-sha")
+    return result
 
 
 def main():
@@ -189,6 +257,11 @@ def main():
     status = sub.add_parser("status")
     status.add_argument("--product", choices=PROJECTS, required=True)
     status.add_argument("--version", required=True)
+    verify = sub.add_parser("verify-source")
+    verify.add_argument("--product", choices=PROJECTS, required=True)
+    for name in ("repository", "run-id", "expected-sha"):
+        verify.add_argument("--"+name, required=True)
+    verify.add_argument("--build-id", type=int, required=True)
     submit = sub.add_parser("first-submit")
     for name in ("product", "repository", "run-id", "expected-sha"):
         submit.add_argument("--"+name, required=True)
@@ -199,9 +272,25 @@ def main():
         if args.command == "status":
             project_read(args.product)
             result = release_status(args.product, args.version, list_builds(args.product))
+        elif args.command == "verify-source":
+            raw, manifest, _ = admit(args.product, args.repository, args.run_id)
+            result = verify_source_upload(args.product, manifest["version"], args.build_id, args.expected_sha)
+            require(read_pointer(args.product) == raw, "release-pointer-changed")
+            result |= {"state": "source_verified", "srpm_sha256": args.expected_sha}
         else:
+            require(args.product == "CFVigil" and args.repository == "morozhenko-apps/cfvigil" and
+                    os.environ.get("GITHUB_REF") == "refs/heads/main" and
+                    os.environ.get("GITHUB_RUN_ATTEMPT") == "1" and
+                    os.environ.get("GITHUB_WORKFLOW_REF") == args.repository + "/.github/workflows/copr-release.yml@refs/heads/main" and
+                    os.environ.get("SUBMIT_FIRST") == "true" and
+                    os.environ.get("SUBMISSION_ENABLED") == "true", "writer-context")
+            no_prior_writer(args.repository, os.environ.get("GITHUB_RUN_ID", ""))
             version, name, data = check_prepared(args.product, args.repository, args.run_id, args.directory, args.expected_sha, args.template)
             result = first_submit(args.product, version, name, data, os.environ.get("COPR_LOGIN", ""), os.environ.get("COPR_TOKEN", ""))
+            # The exact data already checked against the protected prepare output
+            # is the immutable checksum authority for the separate read-only gate.
+            result |= {"srpm_sha256": hashlib.sha256(data).hexdigest(),
+                       "release_run_id": int(args.run_id)}
         print(json.dumps(result, sort_keys=True))
     except (ValueError, KeyError, TypeError, AttributeError, OSError):
         parser.exit(1, "COPR provider state or submission unverified; reconcile before retry\n")

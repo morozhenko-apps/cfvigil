@@ -1,6 +1,7 @@
 """Offline provider boundary and exact first-submission contract."""
 from copy import deepcopy
 import hashlib
+import io
 import json
 from pathlib import Path
 import tempfile
@@ -10,7 +11,7 @@ import sys
 sys.path.insert(0, str(Path(__file__).resolve().parents[1] / "scripts"))
 from urllib.parse import urlparse, parse_qs
 
-from copr_first_provider import CHROOT, OWNER, PROJECTS, PROFILES, first_submit, release_status, list_builds, check_prepared
+from copr_first_provider import CHROOT, OWNER, PROJECTS, PROFILES, first_submit, release_status, list_builds, check_prepared, verify_source_upload, no_prior_writer
 import test_release_copr_admission as fixtures
 
 
@@ -90,6 +91,93 @@ class FirstProviderTests(unittest.TestCase):
             self.submit('RepoTicker',api)
         self.assertEqual(sum(path=='/build/create/upload' for path,_ in calls),1)
         self.assertTrue(calls[-1][0].startswith('/build/list?'))
+
+    def test_given_partial_provider_source_when_first_submit_then_verify_available_fields_without_reposting(self):
+        for product in PROJECTS:
+            for partial in ({"name": PROFILES[product][0], "version": None},
+                            {"name": None, "version": "1.2.3-1.copr"}):
+                api,calls=self.api(product)
+                def request(path, **kwargs):
+                    result=api(path, **kwargs)
+                    return result | {"source_package": partial} if path == "/build/7" else result
+                self.assertEqual(self.submit(product,request)["state"], "submitted_not_verified")
+                self.assertEqual(sum(p == "/build/create/upload" for p,_ in calls),1)
+            for partial in ({"name": "other", "version": None},
+                            {"name": None, "version": "1.2.3-2.copr"}):
+                api,calls=self.api(product)
+                def request(path, **kwargs):
+                    result=api(path, **kwargs)
+                    return result | {"source_package": partial} if path == "/build/7" else result
+                with self.assertRaisesRegex(ValueError, "provider-source-readback"):
+                    self.submit(product,request)
+                self.assertEqual(sum(p == "/build/create/upload" for p,_ in calls),1)
+
+    def test_given_succeeded_provider_build_when_verified_then_exact_source_digest_and_read_only_identity_required(self):
+        product="CFVigil"
+        body=b"source bytes"
+        expected=hashlib.sha256(body).hexdigest()
+        url="https://download.copr.fedorainfracloud.org/results/morozhenko/cfvigil/srpm-builds/7/cf-vigil-1.2.3-1.copr.src.rpm"
+        row=self.fixture(product)
+        row["source_package"]["url"]=url
+        api,calls=self.api(product,initial=[row])
+        def request(path,**kwargs):
+            if path=="/build/7":
+                calls.append((path,kwargs))
+                return row
+            return api(path,**kwargs)
+        class Response(io.BytesIO):
+            status=200
+            headers={}
+            def geturl(self): return url
+        self.assertEqual(verify_source_upload(product,"1.2.3",7,expected,request=request,open_source=lambda _:Response(body)),
+                         {"state":"built_unverified","version":"1.2.3","build_id":7})
+        self.assertFalse(any(path=="/build/create/upload" for path,_ in calls))
+        for build,digest,content in ((8,expected,body),(7,"a"*64,body),(7,expected,b"altered")):
+            with self.assertRaises(ValueError):
+                verify_source_upload(product,"1.2.3",build,digest,request=request,open_source=lambda _:Response(content))
+        row["source_package"]["url"]="https://example.invalid/other"
+        with self.assertRaisesRegex(ValueError,"provider-source-identity"):
+            verify_source_upload(product,"1.2.3",7,expected,request=request,open_source=lambda _:Response(body))
+
+    def test_given_provider_readback_transport_or_identity_mismatch_when_verified_then_refuse(self):
+        product="CFVigil"
+        body=b"source bytes"
+        expected=hashlib.sha256(body).hexdigest()
+        url="https://download.copr.fedorainfracloud.org/results/morozhenko/cfvigil/srpm-builds/7/cf-vigil-1.2.3-1.copr.src.rpm"
+        row=self.fixture(product)
+        row["source_package"]["url"]=url
+        api,calls=self.api(product,initial=[row])
+        def request(path,**kwargs):
+            self.assertFalse(kwargs,"no provider mutation during acceptance")
+            return row if path=="/build/7" else api(path,**kwargs)
+        for response_status, address, headers in ((302,url,{}),(403,url,{}),(200,url+"?x=1",{}),
+                                                  (200,url,{"Content-Encoding":"gzip"})):
+            class Response(io.BytesIO):
+                status=response_status
+                def geturl(self): return address
+            response=Response(body)
+            response.headers=headers
+            with self.subTest(status=response_status,address=address), self.assertRaises(ValueError):
+                verify_source_upload(product,"1.2.3",7,expected,request=request,open_source=lambda _:response)
+        for status in ("pending","running","failed"):
+            row["state"]=status
+            with self.subTest(state=status), self.assertRaises(ValueError):
+                verify_source_upload(product,"1.2.3",7,expected,request=request,open_source=lambda _:self.fail("not succeeded"))
+
+    def test_given_prior_writer_when_new_run_started_then_refuse_second_post(self):
+        def api(path):
+            if "/runs?" in path:
+                return {"total_count":2,"workflow_runs":[{"id":20},{"id":19}]}
+            return {"total_count":1,"jobs":[{"name":"Submit first verified SRPM (not publication)","conclusion":"failure"}]}
+        with self.assertRaisesRegex(ValueError,"writer-already-started"):
+            no_prior_writer("morozhenko-apps/cfvigil","20",api=api)
+
+    def test_given_skipped_prior_writer_when_new_run_started_then_admit(self):
+        def api(path):
+            if "/runs?" in path:
+                return {"total_count":2,"workflow_runs":[{"id":20},{"id":19}]}
+            return {"total_count":1,"jobs":[{"name":"Submit first verified SRPM (not publication)","conclusion":"skipped"}]}
+        no_prior_writer("morozhenko-apps/cfvigil","20",api=api)
 
     def test_given_bound_prepared_artifact_when_admitted_then_exact_bytes_or_refusal(self):
         product='RepoTicker';repo,manifest,_=fixtures.CoprReleaseAdmissionTests().fixture(product);source=manifest['files'][-1]
