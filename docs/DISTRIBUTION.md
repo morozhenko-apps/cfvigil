@@ -224,8 +224,17 @@ publish to COPR or modify the primary release, and requires no provider
 credentials. An existing legacy release or a release missing the verified
 TAR.GZ must be refused, not reconstructed from a development candidate.
 
-COPR is not an enabled public channel until its separately protected writer,
-provider readback and native acceptance succeed. Expect and reconcile each
+The separately protected first writer is manual and disabled by default. It
+requires the reviewed main ref, explicit first-submit selection, an enabled
+submission switch and the protected COPR environment. It consumes only the
+exact prepared artifact ID and SRPM SHA, rechecks current release provenance and
+an empty exact provider project, sends once and reads back the build identity.
+An ambiguous submission is never retried automatically. The independent
+read-only status step reports missing, pending, failed, built-unverified or
+unknown; this is not repository visibility. COPR is not an enabled public
+channel until provider repository readback and native acceptance succeed.
+Later automatic dispatch and version updates require the verified first
+submission and explicit version-reconciliation contract. Expect and reconcile each
 enabled store independently against its actual version; a missing workflow,
 failed build or delayed provider acceptance is not implicit success. Preserve
 the verified direct hub and existing signing. See the [common distribution
