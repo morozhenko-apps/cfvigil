@@ -259,6 +259,13 @@ credentials or writes are needed for acceptance; the check does not establish
 GUI, previous-version upgrade or real-device acceptance. Fail closed if
 provider state, package location, signing key or exact transaction bytes
 cannot be verified.
+COPR may delegate a public Fedora package URL to its Red Hat Pulp storage.
+Allow exactly one HTTPS 301/302/307/308 hop from the canonical CFVigil Fedora
+45 package path to the exact corresponding packages.redhat.com public-copr
+path. Require HTTP 200 on that exact final URL; refuse other redirects,
+origins, changed paths or ambiguous Location headers. The project key is
+read directly from the canonical COPR origin without redirects. This does
+not change the pinned binary checksum, signature, repository or NEVRA gates.
 
 Later automatic dispatch and version updates require the verified first
 submission and explicit version-reconciliation contract. Expect and reconcile each
