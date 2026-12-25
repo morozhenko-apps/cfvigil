@@ -17,7 +17,7 @@ import urllib.parse
 import urllib.request
 import uuid
 
-from copr_release_admission import NoRedirect, admit, require, read_pointer
+from copr_release_admission import NoRedirect, admit, require, read_pointer, read_api
 from public_release_manifest import version_parts, unique_pairs
 from rpm_channel_recipe import PROFILES, read_bounded, MAX_SPEC
 from verify_linux_channel_recipes import MAX_SOURCE_PACKAGE
@@ -139,6 +139,33 @@ def check_prepared(product, repository, run_id, directory, expected_sha, templat
     return manifest["version"], name, data
 
 
+def no_prior_writer(repository, run_id, *, api=read_api):
+    require(re.fullmatch(r"[1-9][0-9]{0,15}", run_id), "writer-run")
+    endpoint = f"repos/{repository}/actions/workflows/copr-release.yml/runs?event=workflow_dispatch&per_page=100"
+    seen = set()
+    for page in range(1, 11):
+        reply = api(f"{endpoint}&page={page}")
+        rows = reply.get("workflow_runs")
+        require(isinstance(rows, list) and len(rows) <= 100 and type(reply.get("total_count")) is int
+                and 0 <= reply["total_count"] <= 1000, "writer-inventory")
+        for row in rows:
+            rid = row.get("id")
+            require(type(rid) is int and rid > 0 and rid not in seen, "writer-inventory")
+            seen.add(rid)
+            if rid == int(run_id):
+                continue
+            jobs = api(f"repos/{repository}/actions/runs/{rid}/jobs?filter=all&per_page=100")
+            items = jobs.get("jobs")
+            require(isinstance(items, list) and jobs.get("total_count") == len(items) <= 100, "writer-jobs")
+            # Refuse prior possible dispatch, including still-running and rerun attempts.
+            require(not any(j.get("name") == "Submit first verified SRPM (not publication)"
+                            and j.get("conclusion") != "skipped" for j in items), "writer-already-started")
+        if len(rows) < 100:
+            require(int(run_id) in seen and len(seen) == reply["total_count"], "writer-inventory")
+            return
+    raise ValueError("writer-inventory")
+
+
 def multipart(product, filename, data):
     boundary = "copr-"+uuid.uuid4().hex
     payload = project_query(product) | {"project_dirname": PROJECTS[product],
@@ -251,6 +278,13 @@ def main():
             require(read_pointer(args.product) == raw, "release-pointer-changed")
             result |= {"state": "source_verified", "srpm_sha256": args.expected_sha}
         else:
+            require(args.product == "CFVigil" and args.repository == "morozhenko-apps/cfvigil" and
+                    os.environ.get("GITHUB_REF") == "refs/heads/main" and
+                    os.environ.get("GITHUB_RUN_ATTEMPT") == "1" and
+                    os.environ.get("GITHUB_WORKFLOW_REF") == args.repository + "/.github/workflows/copr-release.yml@refs/heads/main" and
+                    os.environ.get("SUBMIT_FIRST") == "true" and
+                    os.environ.get("SUBMISSION_ENABLED") == "true", "writer-context")
+            no_prior_writer(args.repository, os.environ.get("GITHUB_RUN_ID", ""))
             version, name, data = check_prepared(args.product, args.repository, args.run_id, args.directory, args.expected_sha, args.template)
             result = first_submit(args.product, version, name, data, os.environ.get("COPR_LOGIN", ""), os.environ.get("COPR_TOKEN", ""))
             # The exact data already checked against the protected prepare output
