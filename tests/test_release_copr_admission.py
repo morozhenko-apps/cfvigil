@@ -99,10 +99,11 @@ class ProductWorkflowContract(unittest.TestCase):
         workflow = yaml.load((root / '.github/workflows/copr-release.yml').read_text(), Loader=yaml.BaseLoader)
         self.assertEqual(set(workflow['on']), {'workflow_dispatch'})
         self.assertEqual(workflow['permissions'], {'contents':'read','actions':'read'})
-        self.assertEqual(set(workflow['jobs']), {'prepare'})
+        self.assertEqual(set(workflow['jobs']), {'prepare','submit-first','status'})
         job = workflow['jobs']['prepare']
         self.assertNotIn('environment', job)
-        self.assertNotIn('secrets.', str(workflow))
+        self.assertNotIn('secrets.', str(job))
+        self.assertNotIn('secrets.', str(workflow['jobs']['status']))
         self.assertNotIn('workflow_run', str(workflow))
         steps = job['steps']
         admit_step = next(step for step in steps if 'copr_release_admission.py' in step.get('run',''))
@@ -113,3 +114,14 @@ class ProductWorkflowContract(unittest.TestCase):
         self.assertEqual(upload['retention-days'], '1')
         self.assertEqual(upload['if-no-files-found'], 'error')
         self.assertEqual(len(upload['path'].splitlines()), 3)
+        submit = workflow['jobs']['submit-first']
+        self.assertEqual(submit['environment'], 'copr-release')
+        for required in ('inputs.submit_first', "refs/heads/main", 'vars.COPR_SUBMISSION_ENABLED'):
+            self.assertIn(required, submit['if'])
+        self.assertEqual(workflow['on']['workflow_dispatch']['inputs']['submit_first']['default'], 'false')
+        self.assertIn('needs.prepare.outputs.artifact_id', str(submit))
+        self.assertIn('needs.prepare.outputs.srpm_sha256', str(submit))
+        self.assertIn('scripts/copr_first_provider.py first-submit', str(submit))
+        self.assertIn('COPR_LOGIN', str(submit));self.assertIn('COPR_TOKEN', str(submit))
+        self.assertIn('scripts/copr_first_provider.py status', str(workflow['jobs']['status']))
+        self.assertIn('COPR first submission is not enabled', str(job))
