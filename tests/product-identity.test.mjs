@@ -20,7 +20,11 @@ test("Mode B identity: product, executable, package and main bundle agree",()=>{
   assert.equal(tauri.productName,"CFVigil");
   assert.equal(tauri.identifier,"com.morozhenko.cfvigil");
   assert.match(cargo,/^\[package\]\s*\nname = "cfvigil"\s*$/m);
-  assert.match(lock,/^\[\[package\]\]\s*\nname = "cfvigil"\s*\nversion = "1\.0\.0"/m);
+  const packageVersion=cargo.match(/^version = "([^"]+)"$/m)?.[1];
+  assert.match(packageVersion,/^[0-9]+\.[0-9]+\.[0-9]+$/);
+  assert.equal(tauri.version,packageVersion);
+  const versions=[...lock.matchAll(/^\[\[package\]\]\s*\nname = "cfvigil"\s*\nversion = "([^"]+)"$/gm)].map(match=>match[1]);
+  assert.deepEqual(versions,[packageVersion]);
   assert.doesNotMatch(cargo,/cfvigil-desktop/);
   assert.doesNotMatch(lock,/name = "cfvigil-desktop"/);
 });
