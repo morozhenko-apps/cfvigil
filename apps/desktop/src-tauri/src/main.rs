@@ -1,6 +1,8 @@
 #![cfg_attr(all(target_os = "windows", not(debug_assertions)), windows_subsystem = "windows")]
 
 mod cloudflare;
+mod card_height;
+use card_height::{COMPACT_HEIGHT, EXPANDED_HEIGHT, MIN_EXPANDED_HEIGHT};
 mod language;
 mod native_messages;
 use native_messages as msg;
@@ -12,6 +14,10 @@ mod polling_policy;
 mod security;
 mod storage;
 mod resource_cache;
+#[cfg(all(feature = "snap-portal", not(target_os = "linux")))]
+compile_error!("snap-portal is Linux-only");
+#[cfg(all(feature = "snap-portal", target_os = "linux"))]
+mod snap_portal;
 #[cfg(test)]
 mod test_http;
 #[cfg(target_os = "linux")]
@@ -23,7 +29,7 @@ mod linux_tray;
 #[cfg(target_os = "windows")]
 mod windows_card;
 
-use cloudflare::{Cloudflare, Resource};
+use cloudflare::{Cloudflare, DetailCursor, Resource};
 use language::LanguagePreference;
 use api_budget::ApiBudget;
 use incident_store::{IncidentJournal, NotificationWindow};
@@ -32,7 +38,7 @@ use resource_cache::ResourceCatalogCache;
 use serde::{Deserialize, Serialize};
 use std::{
     fs,
-    collections::HashSet,
+    collections::{HashMap, HashSet},
     path::PathBuf,
     time::Duration,
     sync::{
@@ -49,11 +55,11 @@ use tauri::{
     tray::{MouseButton, MouseButtonState, TrayIconBuilder, TrayIconEvent},
 };
 
+#[cfg(not(feature = "snap-portal"))]
 const KEYRING_SERVICE: &str = "com.morozhenko.cfvigil.cloudflare";
+#[cfg(not(feature = "snap-portal"))]
 const KEYRING_USER: &str = "cloudflare-api-token-v1";
 const CARD_WIDTH: f64 = 390.0;
-const COMPACT_HEIGHT: f64 = 92.0;
-const EXPANDED_HEIGHT: f64 = 510.0;
 
 fn default_refresh() -> u64 {
     180
@@ -183,29 +189,58 @@ fn write_json<T: Serialize>(app: &AppHandle, name: &str, data: &T) -> Result<(),
     storage::write_atomic(&data_path(app, name)?, data, storage::MAX_JSON_BYTES)
 }
 
+#[cfg(not(feature = "snap-portal"))]
 fn token_entry() -> Result<keyring::Entry, String> {
     keyring::Entry::new(KEYRING_SERVICE, KEYRING_USER)
         .map_err(|_| msg::ERROR_CREDENTIAL_STORE.into())
 }
 
+#[cfg(not(feature = "snap-portal"))]
 fn load_token() -> Result<String, String> {
     token_entry()?
         .get_password()
         .map_err(|_| msg::ERROR_TOKEN_LOCKED.into())
 }
 
+#[cfg(feature = "snap-portal")]
+fn load_token() -> Result<String, String> {
+    snap_portal::read()?.ok_or_else(|| msg::ERROR_TOKEN_LOCKED.into())
+}
+
+#[cfg(not(feature = "snap-portal"))]
+fn token_status() -> Result<bool, String> {
+    let entry = token_entry()?;
+    match entry.get_password() {
+        Ok(value) => Ok(!value.is_empty()),
+        Err(keyring::Error::NoEntry) => Ok(false),
+        Err(_) => Err(msg::ERROR_TOKEN_LOCKED.to_owned()),
+    }
+}
+
+#[cfg(feature = "snap-portal")]
+fn token_status() -> Result<bool, String> {
+    snap_portal::read().map(|value| value.is_some_and(|token| !token.is_empty()))
+}
+
+#[cfg(not(feature = "snap-portal"))]
+fn store_token(secret: &str) -> Result<(), String> {
+    token_entry()?.set_password(secret).map_err(|_| msg::ERROR_TOKEN_WRITE.into())
+}
+
+#[cfg(feature = "snap-portal")]
+fn store_token(secret: &str) -> Result<(), String> {
+    snap_portal::store(secret)
+}
+
 /// Check keyring presence without exposing a token string to the WebView.
 /// Keep a locked or inaccessible vault distinct from an empty vault.
 #[tauri::command]
-async fn get_token_status() -> Result<bool, String> {
-    tauri::async_runtime::spawn_blocking(|| {
-        let entry = token_entry()?;
-        match entry.get_password() {
-            Ok(value) => Ok(!value.is_empty()),
-            Err(keyring::Error::NoEntry) => Ok(false),
-            Err(_) => Err(msg::ERROR_TOKEN_LOCKED.to_owned()),
-        }
-    }).await.map_err(|_| msg::ERROR_CREDENTIAL_SERVICE) ?
+async fn get_token_status(state: State<'_, AppState>) -> Result<bool, String> {
+    let _credential_guard = state.refresh_lock.lock().await;
+    if state.config.lock().unwrap().account_id.is_empty() {
+        return Ok(false);
+    }
+    tauri::async_runtime::spawn_blocking(token_status).await.map_err(|_| msg::ERROR_CREDENTIAL_SERVICE) ?
 }
 
 
@@ -313,7 +348,8 @@ fn superseded_revision(revision: &AtomicU64, captured: u64) -> bool {
 #[derive(PartialEq, Eq)]
 enum CredentialAction {
     None,
-    VerifyExisting,
+    Disconnect,
+    RequireNewToken,
     Replace(String),
 }
 
@@ -321,25 +357,115 @@ fn credential_action(previous: &Config, account_id: &str, token: Option<String>)
     -> CredentialAction {
     match token {
         Some(value) => CredentialAction::Replace(value),
-        None if !account_id.is_empty() && previous.account_id != account_id =>
-            CredentialAction::VerifyExisting,
+        None if account_id.is_empty() && !previous.account_id.is_empty() => CredentialAction::Disconnect,
+        None if !account_id.is_empty() && previous.account_id != account_id => CredentialAction::RequireNewToken,
         None => CredentialAction::None,
     }
 }
 
-// Native operation is injected only at its I/O boundary. On an error the
-// caller aborts BEFORE writing account JSON, changing language, modifying
-// autostart or waking Cloudflare, and no token is returned to the WebView.
-fn perform_credential_action(
+// One durable disconnection barrier precedes every credential replacement.
+// A failure to save the barrier cannot be mistaken for a successful logout;
+// after it succeeds there is no path that restores the previous connection.
+fn commit_credential_transition(
     action: CredentialAction,
-    verify: impl FnOnce() -> Result<(), String>,
+    previous: &Config,
+    next: &Config,
+    mut persist: impl FnMut(&Config) -> Result<(), String>,
+    mut publish: impl FnMut(&Config),
+    mut erase: impl FnMut() -> Result<(), String>,
+    prepare: impl FnOnce(&Config) -> Result<(), String>,
     write: impl FnOnce(&str) -> Result<(), String>,
 ) -> Result<(), String> {
-    match action {
-        CredentialAction::None => Ok(()),
-        CredentialAction::VerifyExisting => verify(),
-        CredentialAction::Replace(secret) => write(&secret),
+    if matches!(action, CredentialAction::None) { return Ok(()); }
+    let disconnected = Config {
+        account_id: String::new(),
+        refresh_seconds: if next.account_id.is_empty() { next.refresh_seconds } else { previous.refresh_seconds },
+    };
+    if let Err(error) = persist(&disconnected) {
+        // Storage failure cannot leave a previous session usable in this
+        // process. Without a persisted barrier, try to erase the credential
+        // and report the failure; never install a new token.
+        publish(&disconnected);
+        let _ = erase();
+        return Err(error);
     }
+    publish(&disconnected);
+    erase()?;
+    match action {
+        CredentialAction::Disconnect => Ok(()),
+        CredentialAction::RequireNewToken => Err(msg::ERROR_NEW_TOKEN_REQUIRED.into()),
+        CredentialAction::Replace(secret) => {
+            prepare(next)?;
+            if let Err(error) = write(&secret) {
+                // A failed native write may have partially stored the replacement.
+                // Keep the durable disconnected state regardless of cleanup outcome.
+                let _ = erase();
+                return Err(error);
+            }
+            if let Err(error) = persist(next) {
+                let _ = erase();
+                return Err(error);
+            }
+            publish(next);
+            Ok(())
+        }
+        CredentialAction::None => unreachable!(),
+    }
+}
+
+#[cfg(not(feature = "snap-portal"))]
+fn erase_token() -> Result<(), String> {
+    match token_entry()?.delete_credential() {
+        Ok(()) | Err(keyring::Error::NoEntry) => Ok(()),
+        Err(_) => Err(msg::ERROR_TOKEN_DELETE.into()),
+    }
+}
+
+#[cfg(feature = "snap-portal")]
+fn erase_token() -> Result<(), String> {
+    snap_portal::erase()
+}
+
+fn account_history_filename(account_id: &str) -> Option<String> {
+    if account_id.len() == 32 && account_id.bytes().all(|ch| ch.is_ascii_hexdigit()) {
+        Some(format!("events.{}.json", account_id.to_ascii_lowercase()))
+    } else {
+        None
+    }
+}
+
+fn load_account_history(app: &AppHandle, account_id: &str, migrate_legacy: bool) -> Result<storage::Loaded<Vec<HistoryEvent>>, String> {
+    let Some(filename) = account_history_filename(account_id) else {
+        return Ok(storage::Loaded { value: Vec::new(), quarantined: false });
+    };
+    let scoped = data_path(app, &filename)?;
+    if migrate_legacy && matches!(fs::symlink_metadata(&scoped), Err(ref error) if error.kind() == std::io::ErrorKind::NotFound) {
+        let legacy = data_path(app, "events.json")?;
+        let loaded = storage::read_or_default::<Vec<HistoryEvent>>(&legacy, storage::MAX_JSON_BYTES)?;
+        if loaded.quarantined { return Ok(loaded); }
+        if legacy.is_file() {
+            // The initially configured account owns the legacy record. Move rather
+            // than copy it; subsequent logins never import unscoped history.
+            fs::rename(&legacy, &scoped).map_err(|_| msg::STORAGE_PERSIST)?;
+        }
+    }
+    storage::read_or_default(&scoped, storage::MAX_JSON_BYTES)
+}
+
+fn publish_connection(app: &AppHandle, state: &AppState, config: &Config, history: Vec<HistoryEvent>) {
+    state.config_revision.fetch_add(1, Ordering::AcqRel);
+    state.ready.store(false, Ordering::Release);
+    state.pending.store(!config.account_id.is_empty(), Ordering::Release);
+    state.provider_warnings.lock().unwrap().clear();
+    state.resources.lock().unwrap().clear();
+    state.last_notified.lock().unwrap().clear();
+    *state.journal.lock().unwrap() = IncidentJournal::empty(&config.account_id);
+    *state.pending_incident.lock().unwrap() = None;
+    *state.history.lock().unwrap() = history;
+    *state.config.lock().unwrap() = config.clone();
+    publish_snapshot(app, state);
+    let _ = app.emit("cfvigil-history-changed", ());
+    state.poll_refresh.send_modify(|revision| *revision = revision.wrapping_add(1));
 }
 
 // No start-at-login entry is installed unless the user explicitly opts in.
@@ -387,6 +513,7 @@ fn acknowledge_incident(state: State<'_, AppState>) {
 
 #[tauri::command]
 fn get_history(state: State<'_, AppState>) -> Vec<HistoryEvent> {
+    if state.config.lock().unwrap().account_id.is_empty() { return Vec::new(); }
     state.history.lock().unwrap().clone()
 }
 
@@ -436,62 +563,52 @@ async fn save_settings(
     // Serialize credentials, settings and network reads: no request may use
     // an old account ID with a newly replaced OS-keyring token.
     let _refresh_guard = state.refresh_lock.lock().await;
-    let token_replaced = token.is_some();
     let previous = state.config.lock().unwrap().clone();
-    // Fail credentials before writing JSON, refreshing the provider, or
-    // committing a locale. A pure locale edit never touches OS keyring.
-    let credential_op = credential_action(&previous, &account_id, token);
-    if !matches!(credential_op, CredentialAction::None) {
+    let action = credential_action(&previous, &account_id, token);
+    let next = Config { account_id: account_id.to_ascii_lowercase(), refresh_seconds };
+    if matches!(action, CredentialAction::None) {
+        if needs_refresh(&previous, &next, false) {
+            write_json(&app, "settings.json", &next)?;
+            *state.config.lock().unwrap() = next.clone();
+            state.config_revision.fetch_add(1, Ordering::AcqRel);
+            state.pending.store(!next.account_id.is_empty(), Ordering::Release);
+            state.provider_warnings.lock().unwrap().clear();
+            invalidate_resources(&state, msg::DATA_PENDING);
+            *state.pending_incident.lock().unwrap() = None;
+            publish_snapshot(&app, &state);
+            state.poll_refresh.send_modify(|revision| *revision = revision.wrapping_add(1));
+        }
+    } else {
+        // Keep all native credential-store calls off the async runtime. The
+        // credential lock remains held until the two-stage operation finishes.
+        let handle = app.clone();
         tauri::async_runtime::spawn_blocking(move || {
-            perform_credential_action(
-                credential_op,
-                || load_token().map(|_| ()),
-                |secret| token_entry()?.set_password(secret)
-                    .map_err(|_| msg::ERROR_TOKEN_WRITE.to_string()),
+            let state = handle.state::<AppState>();
+            let prepared_history = std::cell::RefCell::new(Vec::new());
+            commit_credential_transition(action, &previous, &next,
+                |config| write_json(&handle, "settings.json", config),
+                |config| {
+                    let events = if config.account_id.is_empty() { Vec::new() }
+                        else { std::mem::take(&mut *prepared_history.borrow_mut()) };
+                    publish_connection(&handle, &state, config, events);
+                },
+                erase_token,
+                |config| {
+                    let mut history = load_account_history(&handle, &config.account_id, false)?.value;
+                    history.truncate(500);
+                    normalize_history(&mut history);
+                    let filename = account_history_filename(&config.account_id).ok_or(msg::ERROR_ACCOUNT_ID)?;
+                    // Establish account ownership before committing the new configuration.
+                    write_json(&handle, &filename, &history)?;
+                    *prepared_history.borrow_mut() = history;
+                    write_json(&handle, "resource-catalog.json", &ResourceCatalogCache {
+                        account_id: config.account_id.clone(), resources: Vec::new(),
+                    })?;
+                    write_json(&handle, "incident-state.json", &IncidentJournal::empty(&config.account_id))
+                },
+                store_token,
             )
         }).await.map_err(|_| msg::ERROR_CREDENTIAL_SERVICE)??;
-    }
-    let next = Config { account_id, refresh_seconds };
-    let should_refresh = needs_refresh(&previous, &next, token_replaced);
-    if previous.account_id != next.account_id ||
-        previous.refresh_seconds != next.refresh_seconds {
-        write_json(&app, "settings.json", &next)?;
-        *state.config.lock().unwrap() = next.clone();
-    }
-    if should_refresh {
-        if previous.account_id != next.account_id {
-            // A previous account's resource names must not survive a switch.
-            let empty_catalog = ResourceCatalogCache {
-                account_id: next.account_id.clone(), resources: Vec::new(),
-            };
-            if let Err(error) = write_json(&app, "resource-catalog.json", &empty_catalog) {
-                eprintln!("CFVigil: could not reset resource catalog: {error}");
-            }
-        }
-        // Invalidate any in-flight Cloudflare response before it can publish
-        // rows from a previous account or previous secret after this save.
-        state.config_revision.fetch_add(1, Ordering::AcqRel);
-        state.ready.store(false, Ordering::Release);
-        state.pending.store(!next.account_id.is_empty(), Ordering::Release);
-        state.provider_warnings.lock().unwrap().clear();
-        if previous.account_id != next.account_id {
-            // Never reuse incidents or identities from another account.
-            state.resources.lock().unwrap().clear();
-            state.last_notified.lock().unwrap().clear();
-            let journal = IncidentJournal::empty(&next.account_id);
-            *state.journal.lock().unwrap() = journal.clone();
-            if write_json(&app, "incident-state.json", &journal).is_err() {
-                eprintln!("CFVigil: could not reset the incident journal");
-            }
-        } else {
-            invalidate_resources(&state, msg::DATA_PENDING);
-        }
-        *state.pending_incident.lock().unwrap() = None;
-        publish_snapshot(&app, &state);
-        // One refresh per substantive credentials/polling change.
-        state.poll_refresh.send_modify(|revision| {
-            *revision = revision.wrapping_add(1);
-        });
     }
     // Settings may have saved even when the OS prevents autostart updates.
     // Report the partial outcome instead of silently claiming success.
@@ -655,7 +772,7 @@ async fn set_card_expanded(app: AppHandle, expanded: bool, height: Option<f64>) 
     let height = if expanded {
         let requested = height.unwrap_or(EXPANDED_HEIGHT);
         if !requested.is_finite() { return Err(msg::ERROR_RESIZE.into()); }
-        requested.clamp(COMPACT_HEIGHT + 50.0, EXPANDED_HEIGHT)
+        requested.clamp(MIN_EXPANDED_HEIGHT, EXPANDED_HEIGHT)
     } else { COMPACT_HEIGHT };
     #[cfg(target_os = "linux")]
     if linux_surface::enabled() {
@@ -713,6 +830,7 @@ fn open_resource(state: State<'_, AppState>, key: String) -> Result<(), String> 
 
 #[tauri::command]
 fn open_history_event(state: State<'_, AppState>, id: String) -> Result<(), String> {
+    if state.config.lock().unwrap().account_id.is_empty() { return Err(msg::ERROR_HISTORY_NOT_FOUND.into()); }
     // The URL belongs to the selected historical event, not the current
     // resource (which may now point at a different deployment).
     let url = {
@@ -752,7 +870,92 @@ fn preserved_waf(previous: &[Resource], verified: &HashSet<String>) -> Vec<Resou
         }).collect()
 }
 
-async fn refresh_once(app: AppHandle, budget: &ApiBudget) -> bool {
+#[derive(Default)]
+struct PollProgress {
+    revision: Option<u64>,
+    cursor: DetailCursor,
+    prior_deferred: HashSet<String>,
+    // Last observed deployment before a planned deferral. Kept only in memory
+    // and only for catalog rows, so grey slices do not fabricate new events.
+    deferred_prior: HashMap<String, Resource>,
+    // Verified deployment observations are independent of the runtime overlay.
+    worker_deployments: HashMap<String, Resource>,
+}
+
+impl PollProgress {
+    fn begin_revision(&mut self, revision: u64) {
+        if self.revision != Some(revision) {
+            *self = Self { revision: Some(revision), ..Self::default() };
+        }
+    }
+
+    fn transition_baseline(&mut self, previous: Option<&Resource>, current: &Resource,
+        deferred: bool,
+    ) -> Option<Resource> {
+        fn verified_deployment(row: &Resource) -> bool {
+            (row.kind == "worker" || row.kind == "pages")
+                && row.status != "unknown" && row.attempt_id != "runtime-error-spike"
+        }
+        if deferred {
+            if let Some(old) = previous.filter(|row| verified_deployment(row)) {
+                self.deferred_prior.insert(current.key.clone(), old.clone());
+            }
+        }
+        let baseline = if previous.is_some_and(|row| row.status == "unknown"
+            && row.attempt_id != "runtime-error-spike")
+        {
+            self.deferred_prior.get(&current.key).or(previous).cloned()
+        } else {
+            previous.cloned()
+        };
+        if !deferred && verified_deployment(current) {
+            self.deferred_prior.remove(&current.key);
+        }
+        baseline
+    }
+    fn transition_events<'a>(&mut self, previous_row: Option<&Resource>,
+        current: &'a Resource, raw_worker: Option<&'a Resource>, deferred: bool,
+        verified_runtime_clear: bool,
+    ) -> Vec<(&'a Resource, &'static str)> {
+        let old = self.transition_baseline(previous_row, current, deferred);
+        // Only zone-level WAF incidents alert on first observation. Pre-existing
+        // Workers/Pages deployment attempts do not spam at initial launch.
+        let message = match old.as_ref() {
+            // A stale startup roster (or first scheduled deployment detail)
+            // must not fabricate a new deployment event. Runtime evidence
+            // is independent: a new spike after a deferred poll still alerts.
+            Some(old) if old.detail == msg::DATA_STALE && old.attempt_id.is_empty()
+                && !(self.prior_deferred.contains(&current.key)
+                    && current.attempt_id == "runtime-error-spike") => None,
+            Some(old) => incident_policy::describe_transition(
+                old, current, verified_runtime_clear,
+            ),
+            None => incident_policy::initial_security_event(current),
+        };
+        let mut events: Vec<_> = message.into_iter().map(|message| (current, message)).collect();
+        if let Some(raw) = raw_worker.filter(|row| row.kind == "worker"
+            && matches!(row.status.as_str(), "healthy" | "deploying" | "failed")
+            && !row.attempt_id.is_empty() && row.attempt_id != "runtime-error-spike")
+        {
+            let previous_deployment = self.worker_deployments.insert(raw.key.clone(), raw.clone());
+            let runtime_overlaid = current.attempt_id == "runtime-error-spike"
+                || previous_row.is_some_and(|row| row.attempt_id == "runtime-error-spike");
+            if runtime_overlaid {
+                // The runtime row is never evidence of a deployment's previous
+                // status. Compare raw verified observations, silently seeding
+                // first observation as on ordinary startup.
+                if let Some(before) = previous_deployment.as_ref() {
+                    if let Some(deployment_event) = incident_policy::describe_transition(before, raw, false) {
+                        events.push((raw, deployment_event));
+                    }
+                }
+            }
+        }
+        events
+    }
+}
+
+async fn refresh_once(app: AppHandle, budget: &ApiBudget, progress: &mut PollProgress) -> bool {
     let state = app.state::<AppState>();
     // Hold the credential lock ONLY to take a consistent account/token
     // snapshot. Cloudflare discovery + metrics may take many seconds and must
@@ -774,8 +977,9 @@ async fn refresh_once(app: AppHandle, budget: &ApiBudget) -> bool {
         };
         (config, token, state.config_revision.load(Ordering::Acquire))
     };
+    progress.begin_revision(revision);
     let result = match Cloudflare::new() {
-        Ok(api) => api.discover(&config.account_id, &token, budget).await,
+        Ok(api) => api.discover_rotating(&config.account_id, &token, budget, &mut progress.cursor).await,
         Err(message) => Err(message),
     };
     let discovery = match result {
@@ -795,16 +999,22 @@ async fn refresh_once(app: AppHandle, budget: &ApiBudget) -> bool {
     // and API-budget exhaustion; partial provider failures remain visible.
     let catalog_available = discovery.workers_complete || discovery.pages_complete;
     let warnings = discovery.warnings;
+    let deferred = discovery.deferred;
     let previous = state.resources.lock().unwrap().clone();
     let worker_names: HashSet<String> = discovery.resources.iter()
         .filter(|resource| resource.kind == "worker")
         .map(|resource| resource.name.clone()).collect();
     let mut resources = discovery.resources;
+    // Capture verified provider rows before analytics can replace their
+    // display state with an independent runtime incident.
+    let raw_workers: HashMap<String, Resource> = resources.iter()
+        .filter(|row| row.kind == "worker")
+        .map(|row| (row.key.clone(), row.clone())).collect();
     preserve_unverified_catalogs(&mut resources, &previous,
         discovery.workers_complete, discovery.pages_complete);
     // Metrics never probe the deployed application. Unavailable analytics
     // leave deployment status unchanged rather than inventing an incident.
-    match analytics::query_spikes(&config.account_id, &token, &worker_names, budget).await {
+    let verified_runtime_clear = match analytics::query_spikes(&config.account_id, &token, &worker_names, budget).await {
         Ok(scan) => {
             for resource in resources.iter_mut().filter(|resource| resource.kind == "worker") {
                 if let Some(spike) = scan.spikes.get(&resource.name) {
@@ -827,6 +1037,7 @@ async fn refresh_once(app: AppHandle, budget: &ApiBudget) -> bool {
                     }
                 }
             }
+            scan.verified_clear
         }
         Err(_) => {
             // Total analytics failure also cannot confirm a recovery.
@@ -840,8 +1051,9 @@ async fn refresh_once(app: AppHandle, budget: &ApiBudget) -> bool {
                     resource.attempt_id = old.attempt_id.clone();
                 }
             }
+            HashSet::new()
         }
-    }
+    };
     let verified_zones = match security::detect(&config.account_id, &token, budget).await {
         Ok(mut report) => {
             for current in &mut report.incidents {
@@ -886,41 +1098,40 @@ async fn refresh_once(app: AppHandle, budget: &ApiBudget) -> bool {
     }
     let mut events = Vec::new();
     for current in &resources {
-        let old = previous.iter().find(|entry| entry.key == current.key);
-        // Only zone-level WAF incidents alert on first observation. Pre-existing
-        // Workers/Pages deployment attempts do not spam at initial launch.
-        let message = match old {
-            // A stale startup roster exists for fast display, not for
-            // manufacturing notifications about old provider attempts.
-            Some(old) if old.detail == msg::DATA_STALE && old.attempt_id.is_empty() => None,
-            Some(old) => incident_policy::describe_transition(old, current),
-            None => incident_policy::initial_security_event(current),
-        };
-        let Some(message) = message else { continue; };
-        if message == msg::EVENT_RUNTIME_RECOVERY {
-            state.last_notified.lock().unwrap().remove(
-                &format!("{}:runtime-spike", current.key)
-            );
-        }
-        let notification = incident_policy::notification_identity(current, message);
-        if let Some(identity) = notification.as_ref() {
-            // Reconnects and transient API errors must not re-alert an
-            // already acknowledged attempt as if it were a new failure.
-            if !state.last_notified.lock().unwrap().insert(identity.clone()) {
-                continue;
+        let previous_row = previous.iter().find(|entry| entry.key == current.key);
+        for (current, message) in progress.transition_events(
+            previous_row, current, raw_workers.get(&current.key), deferred.contains(&current.key),
+            current.kind == "worker" && verified_runtime_clear.contains(&current.name),
+        ) {
+            if message == msg::EVENT_RUNTIME_RECOVERY {
+                state.last_notified.lock().unwrap().remove(
+                    &format!("{}:runtime-spike", current.key)
+                );
+            }
+            let notification = incident_policy::notification_identity(current, message);
+            if let Some(identity) = notification.as_ref() {
+                // Reconnects and transient API errors must not re-alert an
+                // already acknowledged attempt as if it were a new failure.
+                if !state.last_notified.lock().unwrap().insert(identity.clone()) {
+                    continue;
+                }
+            }
+            events.push(new_history_event(current, message, events.len()));
+            if notification.is_some() {
+                let notice = IncidentNotice {
+                    key: current.key.clone(),
+                    message: format!("{}: {}", current.name, message),
+                };
+                *state.pending_incident.lock().unwrap() = Some(notice.clone());
+                show_card(&app);
+                let _ = app.emit("cfvigil-incident", &notice);
             }
         }
-        events.push(new_history_event(current, message, events.len()));
-        if notification.is_some() {
-            let notice = IncidentNotice {
-                key: current.key.clone(),
-                message: format!("{}: {}", current.name, message),
-            };
-            *state.pending_incident.lock().unwrap() = Some(notice.clone());
-            show_card(&app);
-            let _ = app.emit("cfvigil-incident", &notice);
-        }
     }
+    progress.prior_deferred = deferred;
+    let live_keys: HashSet<&str> = resources.iter().map(|row| row.key.as_str()).collect();
+    progress.deferred_prior.retain(|key, _| live_keys.contains(key.as_str()));
+    progress.worker_deployments.retain(|key, _| live_keys.contains(key.as_str()));
     for old in previous.iter().filter(|r| r.kind == "zone" && r.attempt_id == "waf-block-spike") {
         if verified_zones.contains(&old.key) && !resources.iter().any(|r| r.key == old.key) {
                 state.last_notified.lock().unwrap().remove(&format!("{}:waf-spike", old.key));
@@ -931,7 +1142,7 @@ async fn refresh_once(app: AppHandle, budget: &ApiBudget) -> bool {
         let mut history = state.history.lock().unwrap();
         history.splice(0..0, events);
         history.truncate(500);
-        if write_json(&app, "events.json", &*history).is_err() {
+        if account_history_filename(&config.account_id).is_some_and(|filename| write_json(&app, &filename, &*history).is_err()) {
             eprintln!("CFVigil: could not persist event history");
         }
         let _ = app.emit("cfvigil-history-changed", ());
@@ -951,22 +1162,46 @@ async fn refresh_once(app: AppHandle, budget: &ApiBudget) -> bool {
             eprintln!("CFVigil: could not persist the incident journal");
         }
     }
-    catalog_available && !budget.exhausted()
+    catalog_available && !budget.blocked()
+}
+
+#[derive(Debug, PartialEq, Eq)]
+enum PollAttempt {
+    Completed(bool),
+    Superseded,
+    Closed,
+}
+
+async fn await_poll_attempt<F: std::future::Future<Output = bool>>(
+    changes: &mut tokio::sync::watch::Receiver<u64>,
+    refresh: F,
+) -> PollAttempt {
+    // Drop the owned refresh future in place before another poll starts.
+    // Prefer a waiting revision change over a simultaneously ready scan.
+    tokio::select! {
+        biased;
+        update = changes.changed() => {
+            if update.is_ok() { PollAttempt::Superseded } else { PollAttempt::Closed }
+        }
+        result = refresh => PollAttempt::Completed(result),
+    }
 }
 
 fn run_polling(app: AppHandle) {
     tauri::async_runtime::spawn(async move {
         let mut changes = app.state::<AppState>().poll_refresh.subscribe();
         let mut failures = 0u32;
+        let mut progress = PollProgress::default();
         loop {
-            // An update while fetching remains unconsumed and triggers
-            // an immediate next cycle after the previous request finishes.
+            // A settings update wakes the same poller and cancels its
+            // outstanding obsolete network future before the next cycle.
             let _ = *changes.borrow_and_update();
             let budget = ApiBudget::new();
-            if refresh_once(app.clone(), &budget).await {
-                failures = 0;
-            } else {
-                failures = failures.saturating_add(1);
+            match await_poll_attempt(&mut changes, refresh_once(app.clone(), &budget, &mut progress)).await {
+                PollAttempt::Completed(true) => failures = 0,
+                PollAttempt::Completed(false) => failures = failures.saturating_add(1),
+                PollAttempt::Superseded => { failures = 0; continue; }
+                PollAttempt::Closed => break,
             }
             let interval = app.state::<AppState>().config.lock().unwrap().refresh_seconds;
             let delay = poll_delay(interval, failures)
@@ -1062,7 +1297,7 @@ fn main() {
                 .map_err(std::io::Error::other)?;
             let stored = read_json::<IncidentJournal>(&handle, "incident-state.json")
                 .map_err(std::io::Error::other)?;
-            let history = read_json::<Vec<HistoryEvent>>(&handle, "events.json")
+            let history = load_account_history(&handle, &settings.value.account_id, true)
                 .map_err(std::io::Error::other)?;
             let catalog = read_json::<ResourceCatalogCache>(&handle, "resource-catalog.json")
                 .map_err(std::io::Error::other)?;
@@ -1382,15 +1617,15 @@ mod settings_effect_tests {
     }
 
     #[test]
-    fn changing_account_without_new_token_requires_existing_keyring_check_first() {
+    fn changing_account_without_new_token_requires_explicit_new_secret() {
         let old = prior();
         assert!(matches!(
             credential_action(&old, &"b".repeat(32), None),
-            CredentialAction::VerifyExisting
+            CredentialAction::RequireNewToken
         ));
         assert!(matches!(
             credential_action(&old, "", None),
-            CredentialAction::None
+            CredentialAction::Disconnect
         ));
         assert!(needs_refresh(&old, &Config {
             account_id: "b".repeat(32), refresh_seconds: old.refresh_seconds
@@ -1490,71 +1725,104 @@ mod settings_effect_tests {
         assert!(token_replaced);
     }
     #[test]
-    fn keyring_none_requires_no_native_read_or_write_even_if_vault_locked() {
-        let reads=Cell::new(0u32);
-        let writes=Cell::new(0u32);
-        let result=perform_credential_action(
-            CredentialAction::None,
-            || { reads.set(reads.get()+1); Err("locked".into()) },
-            |_| { writes.set(writes.get()+1); Err("denied".into()) }
-        );
-        assert!(result.is_ok());
-        assert_eq!(reads.get(),0);
-        assert_eq!(writes.get(),0);
-    }
-
-    #[test]
-    fn foreign_account_verification_denied_aborts_before_any_secret_replacement() {
-        let reads=Cell::new(0u32);
-        let writes=Cell::new(0u32);
-        let result=perform_credential_action(
-            credential_action(&prior(),&"b".repeat(32),None),
-            || {
-                reads.set(reads.get()+1);
-                Err(msg::ERROR_TOKEN_LOCKED.into())
-            },
-            |_| { writes.set(writes.get()+1); Ok(()) }
-        );
-        assert_eq!(result,Err(msg::ERROR_TOKEN_LOCKED.into()));
-        assert_eq!(reads.get(),1);
-        assert_eq!(writes.get(),0);
-    }
-
-    #[test]
-    fn new_token_write_denied_aborts_without_falling_back_to_old_credentials() {
-        let reads=Cell::new(0u32);
-        let writes=Cell::new(0u32);
-        let expected="explicit-secret-for-keyring";
-        let result=perform_credential_action(
-            credential_action(&prior(),&prior().account_id,Some(expected.into())),
-            || { reads.set(reads.get()+1); Ok(()) },
-            |secret| {
-                writes.set(writes.get()+1);
-                assert_eq!(secret,expected);
-                Err(msg::ERROR_TOKEN_WRITE.into())
+    fn connection_transition_never_restores_previous_account_after_initial_barrier() {
+        use std::cell::RefCell;
+        for failure in ["none", "barrier", "barrier-and-erase", "erase", "prepare", "write", "commit"] {
+            let previous = prior();
+            let next = Config { account_id: "b".repeat(32), refresh_seconds: 300 };
+            let persisted = RefCell::new(previous.account_id.clone());
+            let active = RefCell::new(previous.account_id.clone());
+            let secret = RefCell::new(Some("previous-synthetic"));
+            let trace = RefCell::new(Vec::new());
+            let result = commit_credential_transition(
+                CredentialAction::Replace("new-synthetic".into()), &previous, &next,
+                |config| {
+                    let step = if config.account_id.is_empty() { "barrier" } else { "commit" };
+                    trace.borrow_mut().push(step);
+                    if failure == step || (step == "barrier" && failure == "barrier-and-erase") { return Err(step.into()); }
+                    *persisted.borrow_mut() = config.account_id.clone();
+                    Ok(())
+                },
+                |config| {
+                    trace.borrow_mut().push(if config.account_id.is_empty() { "disconnect" } else { "connect" });
+                    *active.borrow_mut() = config.account_id.clone();
+                },
+                || {
+                    trace.borrow_mut().push("erase");
+                    if failure == "erase" || failure == "barrier-and-erase" { return Err("erase".into()); }
+                    *secret.borrow_mut() = None;
+                    Ok(())
+                },
+                |_| {
+                    trace.borrow_mut().push("prepare");
+                    if failure == "prepare" { return Err("prepare".into()); }
+                    Ok(())
+                },
+                |value| {
+                    trace.borrow_mut().push("write");
+                    assert_eq!(value,"new-synthetic");
+                    // Simulate even a partially successful native write.
+                    *secret.borrow_mut() = Some("new-synthetic");
+                    if failure == "write" { return Err("write".into()); }
+                    Ok(())
+                },
+            );
+            if failure == "none" {
+                assert!(result.is_ok());
+                assert_eq!(&*persisted.borrow(), &next.account_id);
+                assert_eq!(&*active.borrow(), &next.account_id);
+                assert_eq!(*secret.borrow(), Some("new-synthetic"));
+                assert_eq!(&*trace.borrow(), &["barrier","disconnect","erase","prepare","write","commit","connect"]);
+            } else if failure.starts_with("barrier") {
+                assert!(result.is_err());
+                assert_eq!(&*persisted.borrow(), &previous.account_id);
+                assert!(active.borrow().is_empty());
+                assert_eq!(&*trace.borrow(), &["barrier","disconnect","erase"]);
+                assert_eq!(*secret.borrow(), if failure == "barrier" { None } else { Some("previous-synthetic") });
+            } else {
+                assert!(result.is_err());
+                assert!(persisted.borrow().is_empty(),"{failure}");
+                assert!(active.borrow().is_empty(),"{failure}");
+                assert!(!trace.borrow().contains(&"connect"));
+                if failure != "erase" { assert_eq!(*secret.borrow(), None, "{failure}"); }
             }
-        );
-        assert_eq!(result,Err(msg::ERROR_TOKEN_WRITE.into()));
-        assert_eq!(reads.get(),0);
-        assert_eq!(writes.get(),1);
+        }
     }
 
     #[test]
-    fn successful_explicit_token_write_uses_only_the_provided_secret() {
-        let reads=Cell::new(0u32);
-        let writes=Cell::new(0u32);
-        let result=perform_credential_action(
-            CredentialAction::Replace("verified-test-secret".into()),
-            || { reads.set(reads.get()+1); Err("unexpected read".into()) },
-            |secret| {
-                writes.set(writes.get()+1);
-                assert_eq!(secret,"verified-test-secret");
-                Ok(())
-            }
-        );
-        assert_eq!(result,Ok(()));
-        assert_eq!(reads.get(),0);
-        assert_eq!(writes.get(),1);
+    fn explicit_disconnect_and_missing_replacement_token_never_reuse_existing_credentials() {
+        use std::cell::RefCell;
+        for (next_id, action, expected_ok) in [
+            (String::new(), CredentialAction::Disconnect, true),
+            ("b".repeat(32), CredentialAction::RequireNewToken, false),
+        ] {
+            let previous = prior();
+            let next = Config { account_id: next_id, refresh_seconds: 180 };
+            let steps = RefCell::new(Vec::new());
+            let result = commit_credential_transition(action, &previous, &next,
+                |config| { assert!(config.account_id.is_empty()); steps.borrow_mut().push("persist-empty"); Ok(()) },
+                |config| { assert!(config.account_id.is_empty()); steps.borrow_mut().push("disconnect"); },
+                || { steps.borrow_mut().push("erase"); Ok(()) },
+                |_| panic!("unauthorized prepare"), |_| panic!("unauthorized secret write"));
+            assert_eq!(result.is_ok(), expected_ok);
+            assert_eq!(&*steps.borrow(), &["persist-empty","disconnect","erase"]);
+        }
+    }
+
+    #[test]
+    fn unchanged_connection_never_touches_keyring_or_persistence() {
+        let config = prior();
+        assert_eq!(commit_credential_transition(CredentialAction::None, &config, &config,
+            |_| panic!("persist"), |_| panic!("publish"), || panic!("erase"), |_| panic!("prepare"), |_| panic!("write")), Ok(()));
+    }
+
+    #[test]
+    fn history_paths_are_bound_to_valid_canonical_account_identity() {
+        assert_eq!(account_history_filename(&"A".repeat(32)), Some(format!("events.{}.json", "a".repeat(32))));
+        assert_ne!(account_history_filename(&"a".repeat(32)), account_history_filename(&"b".repeat(32)));
+        for invalid in ["", "../events.json", "not-an-account", "zzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzz"] {
+            assert!(account_history_filename(invalid).is_none());
+        }
     }
 
 }
@@ -1565,6 +1833,172 @@ mod mode_b_partial_state_tests {
     use super::*;
     use std::sync::{Arc, Barrier};
     use std::thread;
+
+
+    #[test]
+    fn settings_change_drops_inflight_scan_before_new_attempt() {
+        tauri::async_runtime::block_on(async {
+            let (sender, mut changes) = tokio::sync::watch::channel(0u64);
+            let dropped = std::sync::atomic::AtomicBool::new(false);
+            struct DropProof<'a>(&'a std::sync::atomic::AtomicBool);
+            impl Drop for DropProof<'_> {
+                fn drop(&mut self) { self.0.store(true, Ordering::Release); }
+            }
+            let (started, waiting) = tokio::sync::oneshot::channel();
+            let old = async {
+                let _guard = DropProof(&dropped);
+                started.send(()).unwrap();
+                std::future::pending::<bool>().await
+            };
+            let change = async {
+                waiting.await.unwrap();
+                sender.send_modify(|current| *current += 1);
+            };
+            let (outcome, ()) = tokio::time::timeout(Duration::from_secs(2), async {
+                tokio::join!(await_poll_attempt(&mut changes, old), change)
+            }).await.expect("obsolete scan must not wait for provider completion");
+            assert_eq!(outcome, PollAttempt::Superseded);
+            assert!(dropped.load(Ordering::Acquire));
+            let next = await_poll_attempt(&mut changes, async { true }).await;
+            assert_eq!(next, PollAttempt::Completed(true));
+            drop(sender);
+            assert_eq!(await_poll_attempt(&mut changes, std::future::pending()).await, PollAttempt::Closed);
+        });
+    }
+
+
+    #[test]
+    fn obsolete_http_request_is_cancelled_before_following_request() {
+        use std::io::Read;
+        use std::net::TcpListener;
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let address = listener.local_addr().unwrap();
+        let (accepted, ready) = tokio::sync::oneshot::channel();
+        let server = thread::spawn(move || {
+            let (mut socket, _) = listener.accept().unwrap();
+            socket.set_read_timeout(Some(Duration::from_secs(5))).unwrap();
+            let mut headers = Vec::new();
+            let mut byte = [0u8; 1];
+            while !headers.ends_with(b"\r\n\r\n") {
+                assert!(headers.len() < 8192);
+                socket.read_exact(&mut byte).unwrap();
+                headers.push(byte[0]);
+            }
+            accepted.send(()).unwrap();
+            // The test provider never sends response headers. Cancelling its
+            // only request should close the incomplete HTTP/1 connection.
+            socket.read(&mut byte).unwrap() == 0
+        });
+        tauri::async_runtime::block_on(async {
+            let (sender, mut changes) = tokio::sync::watch::channel(0u64);
+            let subsequent = std::sync::atomic::AtomicBool::new(false);
+            let old = async {
+                let client = reqwest::Client::builder().no_proxy()
+                    .timeout(Duration::from_secs(8)).build().unwrap();
+                let _ = client.get(format!("http://{address}/synthetic")).send().await;
+                subsequent.store(true, Ordering::Release);
+                true
+            };
+            let change = async {
+                ready.await.unwrap();
+                sender.send_modify(|current| *current += 1);
+            };
+            let (outcome, ()) = tokio::time::timeout(Duration::from_secs(3), async {
+                tokio::join!(await_poll_attempt(&mut changes, old), change)
+            }).await.expect("obsolete HTTP request must stop promptly");
+            assert_eq!(outcome, PollAttempt::Superseded);
+            assert!(!subsequent.load(Ordering::Acquire));
+            assert_eq!(await_poll_attempt(&mut changes, async { true }).await, PollAttempt::Completed(true));
+        });
+        assert!(server.join().unwrap());
+    }
+
+    #[test]
+    fn new_build_failure_and_verified_runtime_recovery_both_survive() {
+        let mut progress = PollProgress::default();
+        progress.begin_revision(1);
+        let stable = resource("worker", "synthetic", "healthy", "attempt-a");
+        let spike = resource("worker", "synthetic", "failed", "runtime-error-spike");
+        let failed = resource("worker", "synthetic", "failed", "attempt-b");
+        assert!(progress.transition_events(None, &stable, Some(&stable), false, true).is_empty());
+        assert_eq!(progress.transition_events(Some(&stable), &spike, Some(&stable), false, false)
+            .iter().map(|(_, m)| *m).collect::<Vec<_>>(), vec![msg::EVENT_RUNTIME_SPIKE]);
+        let events = progress.transition_events(Some(&spike), &failed, Some(&failed), false, true);
+        assert_eq!(events.iter().map(|(_, m)| *m).collect::<Vec<_>>(),
+            vec![msg::EVENT_RUNTIME_RECOVERY, msg::EVENT_BUILD_FAILURE]);
+        assert_eq!(incident_policy::notification_identity(events[1].0, events[1].1),
+            Some("worker:synthetic:failed:attempt-b".into()));
+        assert!(progress.transition_events(Some(&failed), &failed, Some(&failed), false, true).is_empty());
+    }
+
+    #[test]
+    fn ongoing_runtime_spike_does_not_hide_or_repeat_verified_deployment_events() {
+        let mut progress = PollProgress::default();
+        progress.begin_revision(1);
+        let stable = resource("worker", "synthetic", "healthy", "attempt-a");
+        let spike = resource("worker", "synthetic", "failed", "runtime-error-spike");
+        let building = resource("worker", "synthetic", "deploying", "attempt-b");
+        let failed = resource("worker", "synthetic", "failed", "attempt-b");
+        let unavailable = resource("worker", "synthetic", "unknown", "");
+        assert!(progress.transition_events(None, &stable, Some(&stable), false, true).is_empty());
+        let appeared = progress.transition_events(Some(&stable), &spike, Some(&building), false, false);
+        assert_eq!(appeared.iter().map(|(_, m)| *m).collect::<Vec<_>>(),
+            vec![msg::EVENT_RUNTIME_SPIKE, msg::EVENT_BUILD_STARTED]);
+        assert!(progress.transition_events(Some(&spike), &spike, Some(&unavailable), true, false).is_empty());
+        let failure = progress.transition_events(Some(&spike), &spike, Some(&failed), false, false);
+        assert_eq!(failure.len(), 1);
+        assert_eq!(failure[0].1, msg::EVENT_BUILD_FAILURE);
+        assert_eq!(incident_policy::notification_identity(failure[0].0, failure[0].1),
+            Some("worker:synthetic:failed:attempt-b".into()));
+        let history = new_history_event(failure[0].0, failure[0].1, 0);
+        assert_eq!(history.category, "incident");
+        assert_eq!(history.url, failed.url);
+        assert!(progress.transition_events(Some(&spike), &spike, Some(&failed), false, false).is_empty());
+        let recovered = progress.transition_events(Some(&spike), &failed, Some(&failed), false, true);
+        assert_eq!(recovered.iter().map(|(_, m)| *m).collect::<Vec<_>>(),
+            vec![msg::EVENT_RUNTIME_RECOVERY]);
+
+        progress.begin_revision(2);
+        // Rehydrated spike cannot establish an unknown old deployment.
+        let first = progress.transition_events(Some(&spike), &failed, Some(&failed), false, true);
+        assert_eq!(first.iter().map(|(_, m)| *m).collect::<Vec<_>>(),
+            vec![msg::EVENT_RUNTIME_RECOVERY]);
+    }
+
+    #[test]
+    fn planned_deferral_does_not_repeat_existing_deployment_events() {
+        let mut progress = PollProgress::default();
+        progress.begin_revision(1);
+        let healthy = resource("worker", "synthetic", "healthy", "attempt-a");
+        let mut deferred = resource("worker", "synthetic", "unknown", "");
+        deferred.detail = msg::DATA_STALE.into();
+        let old = progress.transition_baseline(Some(&healthy), &deferred, true).unwrap();
+        assert_eq!(incident_policy::describe_transition(&old, &deferred, false), None);
+        let old = progress.transition_baseline(Some(&deferred), &healthy, false).unwrap();
+        assert_eq!(incident_policy::describe_transition(&old, &healthy, false), None);
+
+        let deploying = resource("worker", "synthetic", "deploying", "attempt-b");
+        progress.transition_baseline(Some(&deploying), &deferred, true);
+        let failed = resource("worker", "synthetic", "failed", "attempt-b");
+        let old = progress.transition_baseline(Some(&deferred), &failed, false).unwrap();
+        assert_eq!(incident_policy::describe_transition(&old, &failed, false), Some(msg::EVENT_BUILD_FAILURE));
+
+        progress.transition_baseline(Some(&failed), &deferred, true);
+        progress.begin_revision(2);
+        let old = progress.transition_baseline(Some(&deferred), &healthy, false).unwrap();
+        assert_eq!(old.status, "unknown");
+    }
+
+    #[test]
+    fn deferred_deployment_prior_never_overrides_runtime_recovery_evidence() {
+        let mut progress = PollProgress::default();
+        let healthy = resource("worker", "synthetic", "healthy", "attempt-a");
+        let deferred = resource("worker", "synthetic", "unknown", "");
+        progress.transition_baseline(Some(&healthy), &deferred, true);
+        let spike = resource("worker", "synthetic", "unknown", "runtime-error-spike");
+        let old = progress.transition_baseline(Some(&spike), &deferred, true).unwrap();
+        assert_eq!(incident_policy::describe_transition(&old, &deferred, true), Some(msg::EVENT_RUNTIME_RECOVERY));
+    }
 
     fn resource(kind: &str, name: &str, state: &str, attempt: &str) -> Resource {
         Resource {

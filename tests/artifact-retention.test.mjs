@@ -1,7 +1,7 @@
 import test from "node:test";
 import assert from "node:assert/strict";
 import {readFileSync} from "node:fs";
-import {validateR2Receipt,deletePublishedArtifacts} from "../scripts/cleanup-published-artifacts.mjs";
+import {validateR2Receipt,deletePublishedArtifacts,deleteExactReleaseArtifacts} from "../scripts/cleanup-published-artifacts.mjs";
 
 const BASE = "https://download.morozhenko.com/dist/CFVigil/";
 const HASH = "a".repeat(64);
@@ -322,4 +322,27 @@ test("Mode B same archive ID reused for two distinct platform names must not del
   );
   assert.equal(lists,1,"one read-only inventory for both platforms");
   assert.equal(deletes,0,"a duplicated ID must never authorize cleanup");
+});
+
+
+test("exact release cleanup requires frozen IDs and accepted metadata", async()=>{
+  const input=receipt();
+  const expected={run:51,commit:COMMIT,version:"0.1.0",metadata:"accepted",
+    ids:{"cfvigil-release-linux":101,"cfvigil-release-windows":102,"cfvigil-release-manifest":103,"cfvigil-release-apt":104}};
+  let rows=Object.entries(expected.ids).map(([name,id])=>({name,id,workflow_run:{id:51,head_sha:COMMIT}}));
+  const deleted=[];
+  const request=async(url,options={})=>{
+    if(options.method==="DELETE"){
+      const id=Number(url.split("/").pop());
+      deleted.push(id); rows=rows.filter(a=>a.id!==id);
+      return {status:204};
+    }
+    return {status:200,json:async()=>({artifacts:rows})};
+  };
+  await assert.rejects(deleteExactReleaseArtifacts(input,{...expected,metadata:"pending"},"token",request),/authority/);
+  await assert.rejects(deleteExactReleaseArtifacts(input,{...expected,ids:{...expected.ids,"cfvigil-release-manifest":999}},"token",request),/identity/);
+  assert.deepEqual(deleted,[]);
+  assert.equal(await deleteExactReleaseArtifacts(input,expected,"token",request),4);
+  assert.deepEqual(deleted,[101,102,103,104]);
+  assert.equal(await deleteExactReleaseArtifacts(input,expected,"token",request),0);
 });

@@ -687,3 +687,99 @@ async fn pages_production_query_excludes_newer_preview_result() {
     assert_eq!(page.attempt_id,"live");
     assert!(server.paths().iter().any(|p|p.ends_with("?env=production")));
 }
+
+#[tokio::test]
+async fn given_latest_worker_build_is_preview_when_production_history_is_not_available_then_never_false_green() {
+    for preview_status in ["queued", "running", "stopped"] {
+        let account = "a".repeat(32);
+        let tag = "b".repeat(32);
+        let other_tag = "c".repeat(32);
+        let account_copy = account.clone();
+        let server = Loopback::start(move |path| {
+            let base = format!("/accounts/{account_copy}");
+            if path == format!("{base}/workers/scripts") {
+                okay(json!([
+                    {"id":"worker-preview","tag":"b".repeat(32)},
+                    {"id":"worker-production","tag":"c".repeat(32)},
+                ]))
+            } else if path == format!("{base}/pages/projects") {
+                pages(json!([]), 1)
+            } else if path.starts_with(&format!("{base}/builds/builds/latest?")) {
+                okay(json!({"builds": {
+                    ("b".repeat(32)): {
+                        "build_trigger_metadata":{"build_trigger_source":"pull_request"},
+                        "created_on":"2026-10-26T12:02:00Z",
+                        "status":preview_status, "build_outcome":"fail",
+                        "build_uuid":"182bd5e5-6e1a-4fe4-a799-aa6d9a6ab26e"
+                    },
+                    ("c".repeat(32)): {
+                        "build_trigger_metadata":{"build_trigger_source":"push"},
+                        "created_on":"2026-10-26T12:01:00Z",
+                        "status":"stopped", "build_outcome":"fail",
+                        "build_uuid":"282bd5e5-6e1a-4fe4-a799-aa6d9a6ab26e"
+                    }
+                }}))
+            } else if path.ends_with("/deployments?page=1&per_page=1") {
+                okay(json!({"deployments":[{"id":"older-serving","created_on":"2026-10-26T12:00:00Z"}]}))
+            } else { panic!("unexpected local endpoint: {path}"); }
+        });
+        let result = server.client().discover(&account, "test-only-token", &ApiBudget::new()).await.unwrap();
+        let preview = result.resources.iter().find(|r| r.key == "worker:worker-preview").unwrap();
+        assert_eq!(preview.status, "unknown", "preview does not prove production status");
+        assert!(!result.complete);
+        assert!(result.workers_complete && result.pages_complete);
+        assert!(preview.attempt_id.is_empty());
+        assert_eq!(preview.detail, msg::DETAIL_BUILDS_UNAVAILABLE);
+        let production = result.resources.iter().find(|r| r.key == "worker:worker-production").unwrap();
+        assert_eq!(production.status, "failed");
+        assert!(result.warnings.iter().any(|w| w.starts_with("Workers Builds:")));
+        let paths = server.paths();
+        assert_eq!(paths.len(), 5);
+        assert!(paths.iter().any(|p| p.contains(&format!("external_script_ids={tag},{other_tag}"))));
+    }
+}
+
+#[tokio::test]
+async fn given_large_stable_catalog_when_polled_repeatedly_then_details_rotate_and_other_providers_have_budget() {
+    for page_count in [1usize, 128] {
+        let account = "a".repeat(32);
+        let server = Loopback::start(move |path| {
+            if path.ends_with("/workers/scripts") {
+                okay(json!((0..128).map(|i| json!({"id":format!("worker-{i:03}"),"tag":format!("{i:032x}")})).collect::<Vec<_>>()))
+            } else if path.ends_with("/pages/projects") {
+                okay(json!((0..page_count).map(|i| json!({"name":format!("page-{i:03}")})).collect::<Vec<_>>()))
+            } else if path.contains("/builds/builds/latest?") {
+                okay(json!({"builds":{}}))
+            } else if path.contains("/workers/scripts/worker-") && path.ends_with("/deployments?page=1&per_page=1") {
+                okay(json!({"deployments":[{"id":"test-deploy","created_on":"2026-10-26T12:00:00Z"}]}))
+            } else if path.contains("/pages/projects/page-") && path.ends_with("/deployments?env=production") {
+                okay(json!([{"id":"page-deploy","created_on":"2026-10-26T12:00:00Z","latest_stage":{"status":"success"}}]))
+            } else {
+                panic!("unexpected local fixture request: {path}")
+            }
+        });
+        let mut verified = HashSet::new();
+        let mut verified_pages = HashSet::new();
+        let mut cursor = DetailCursor::default();
+        for _ in 0..5 {
+            let start = server.paths().len();
+            let budget = ApiBudget::new();
+            let scan = server.client().discover_rotating(&account, "test-only-token", &budget, &mut cursor).await.unwrap();
+            assert_eq!(scan.resources.len(),128 + page_count);
+            assert!(scan.workers_complete && scan.pages_complete);
+            assert!(!scan.deferred.is_empty());
+            assert!(scan.resources.iter().filter(|r| scan.deferred.contains(&r.key)).all(|r| r.status == "unknown"));
+            verified.extend(scan.resources.iter().filter(|row| row.kind == "worker" && row.status == "healthy").map(|row| row.key.clone()));
+            assert!(scan.resources.iter().any(|row| row.kind == "pages" && row.status == "healthy"));
+            verified_pages.extend(scan.resources.iter().filter(|row| row.kind == "pages" && row.status == "healthy").map(|row| row.key.clone()));
+            // Preserve the actual quota for all sixteen worker analytics chunks,
+            // one zone catalog and the thirty supported WAF zones.
+            assert!(server.paths().len() - start <= 120 - 16 - 31);
+            assert!(!budget.exhausted());
+            for _ in 0..47 { assert!(budget.check().is_ok()); }
+            assert!(!budget.blocked());
+        }
+        assert_eq!(verified.len(),128);
+        assert_eq!(verified_pages.len(),page_count);
+    }
+}

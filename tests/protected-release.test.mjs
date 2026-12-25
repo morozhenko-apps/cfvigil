@@ -29,16 +29,18 @@ test("protected release tag validation has real GPG and dpkg prerequisites",()=>
   assert.ok(install >= 0 && verify > install,"real signed-APT integration dependencies must precede tag validation");
 });
 
-test("publication orders R2 readback ahead of cleanup and text-only GitHub release",()=>{
+test("publication orders aggregate gate, R2 and GitHub metadata ahead of cleanup",()=>{
   assert.match(release,/python" scripts\/r2_release\.py/);
   assert.match(release,/--receipt "\$RUNNER_TEMP\/publication-receipt\.json"/);
-  assert.match(release,/needs: \[validate, linux, windows, publish\]/);
-  assert.match(release,/needs: \[validate, publish, cleanup\]/);
+  assert.match(release,/needs: \[validate, linux, windows, build-gate, sign-apt, publish, github-release\]/);
+  assert.match(release,/needs: \[validate, build-gate, publish\]/);
+  assert.match(release,/needs: \[validate, linux, windows, build-gate\]/);
+  assert.match(release,/needs: \[validate, linux, windows, build-gate, sign-apt\]/);
   assert.match(release,/scripts\/cleanup-published-artifacts\.mjs/);
   assert.match(release,/name: cfvigil-release-linux/);
   assert.match(release,/name: cfvigil-release-windows/);
   assert.match(release,/retention-days: 1/);
-  assert.match(release,/gh release create/);
+  assert.match(release,/scripts\/github_release_metadata\.py/);
   assert.doesNotMatch(release,/gh release upload|gh release create.*\*\.deb/);
 });
 
@@ -70,15 +72,16 @@ test("release artifact handoff paths match the verified Linux and Windows stagin
   // GitHub interpolates double-braced expressions; any trailing brace is a
   // literal path character and silently breaks artifact upload/download.
   assert.doesNotMatch(release,/\$\{\{[^}\n]+\}\}\}/);
-  const handoffPaths = [...release.matchAll(/^\s*path: (\$\{\{ runner\.temp \}\}\/release\/(?:linux|windows)(?:\/\*)?)\s*$/gm)]
-    .map(match => match[1]).sort();
-  assert.deepEqual(handoffPaths, [
-    "${{ runner.temp }}/release/linux",
-    "${{ runner.temp }}/release/linux/*",
-    "${{ runner.temp }}/release/windows",
-    "${{ runner.temp }}/release/windows/*"
-  ]);
-  assert.equal(release.split("\n").filter(line => /^\s*path:.*runner\.temp/.test(line)).length, 4);
+  for (const platform of ["linux","windows"]) {
+    assert.equal(release.split("\n").filter(line =>
+      line.includes("artifact-ids:") && line.includes("needs."+platform+".outputs.artifact_id")).length,3);
+    assert.ok(release.includes("runner.temp }}/release/"+platform+"/candidate.json"));
+  }
+  assert.match(release,/artifact-ids: \$\{\{ needs\.build-gate\.outputs\.manifest_id \}\}/);
+  assert.match(release,/scripts\/release_transport\.py create/);
+  assert.match(release,/scripts\/release_transport\.py verify/);
+  assert.match(release,/METADATA_ACCEPTANCE: \$\{\{ needs\.github-release\.outputs\.acceptance \}\}/);
+  assert.doesNotMatch(release,/path:.*release\/(?:linux|windows)\/\*/);
   assert.match(release,/--target "\$RUNNER_TEMP\/release\/linux"/);
   assert.match(release,/--target "\$folder"/);
 });
@@ -91,4 +94,23 @@ test("GivenPublishedRelease_WhenMainlineIsInspected_ThenRetiredRecoveryCannotGra
   assert.match(release,/tags: \['v\*'\]/);
   assert.match(release,/environment: cfvigil-release/);
   assert.doesNotMatch(release,/release-recovery|workflow_dispatch:/);
+});
+
+
+test("signed APT retry transport is public metadata only and signing credentials stay isolated",()=>{
+  const sign=release.slice(release.indexOf("\n  sign-apt:"),release.indexOf("\n  publish:"));
+  const publish=release.slice(release.indexOf("\n  publish:"),release.indexOf("\n  github-release:"));
+  assert.match(sign,/environment: cfvigil-release/);
+  assert.match(sign,/CFVIGIL_APT_SIGNING_SUBKEY_BASE64/);
+  assert.doesNotMatch(sign,/CFVIGIL_R2_ACCESS_KEY_ID|CFVIGIL_R2_SECRET_ACCESS_KEY/);
+  assert.match(sign,/scripts\/signed_apt_transport\.py freeze/);
+  const names=[...sign.matchAll(/^\s+\$\{\{ runner\.temp \}\}\/signed-apt\/(.+)$/gm)].map(x=>x[1]).sort();
+  assert.deepEqual(names,["InRelease","Packages","Packages.gz","cfvigil-archive-keyring.gpg"]);
+  assert.match(sign,/retention-days: 1/);
+  assert.match(publish,/environment: cfvigil-release/);
+  assert.match(publish,/artifact-ids: \$\{\{ needs\.sign-apt\.outputs\.artifact_id \}\}/);
+  assert.match(publish,/scripts\/signed_apt_transport\.py restore/);
+  assert.doesNotMatch(publish,/SIGNING_SUBKEY_BASE64|SUBKEY_PASSPHRASE|gpg --homedir/);
+  assert.ok(publish.indexOf("scripts/signed_apt_transport.py restore")<publish.indexOf("scripts/r2_release.py"));
+  assert.match(release,/APT_ID: \$\{\{ needs\.sign-apt\.outputs\.artifact_id \}\}/);
 });

@@ -1,0 +1,4 @@
+{
+  "version": "1.1.0",
+  "notes": "Cloudflare monitoring now preserves verified deployment transitions during temporary incidents, handles polling limits more reliably and re-arms runtime alerts only after verified recovery. Switching accounts disconnects old credentials before reconnecting. Wayland layout and settings reliability are improved. Linux TAR.GZ and RPM packages join DEB and AppImage."
+}
