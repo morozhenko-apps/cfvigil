@@ -32,7 +32,9 @@ inside() {
   local base='https://download.copr.fedorainfracloud.org/results/morozhenko/cfvigil'
   local release='1.copr.fc45' repo='cfvigil-copr-verified'
   local package='cf-vigil' name="cf-vigil-$version-$release.x86_64"
-  local source_name="cf-vigil-$version-1.copr.src.rpm"
+  # The source uploaded from Ubuntu is 1.copr; RPM reparses the spec in
+  # Fedora and derives the binary source NVR from the rendered release.
+  local source_name="cf-vigil-$version-$release.src.rpm"
   local url="$base/fedora-45-x86_64/Packages/c/$name.rpm"
   local work cleanup_command repo_file="/etc/yum.repos.d/$repo.repo"
   [[ ! -e "$repo_file" && ! -L "$repo_file" ]] || refuse 'repository config already exists'
