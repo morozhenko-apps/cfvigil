@@ -1,1 +1,1 @@
-Validate CFVigil 1.1.0 unpublished candidate with exact version, source provenance and required package checks. No publication.
+Fedora 45 RPM acceptance image refresh for 1.1.0
