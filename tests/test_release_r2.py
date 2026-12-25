@@ -31,7 +31,8 @@ class PublicationFixture(unittest.TestCase):
         self.bundle = root / "release"
         self.apt = root / "apt"
         names = {
-            "linux": ["cfvigil_0.1.0_amd64.deb", "CFVigil-0.1.0-linux-x64.AppImage"],
+            "linux": ["cfvigil_0.1.0_amd64.deb", "CFVigil-0.1.0-linux-x64.AppImage",
+                      "CFVigil-0.1.0-linux-x64.tar.gz", "cf-vigil-0.1.0-1.x86_64.rpm"],
             "windows": ["CFVigil-Setup-0.1.0-win-x64.exe"],
         }
         for platform, items in names.items():
@@ -131,7 +132,7 @@ class PublicationFixture(unittest.TestCase):
                                         "linux/InRelease"})
         self.assertEqual(sum(k.endswith(".deb") for k in immutable), 1)
         self.assertFalse(any(k.startswith(("apt/", "releases/")) for k in immutable))
-        self.assertEqual(len(platforms["cfvigil-release-linux"]), 4)
+        self.assertEqual(len(platforms["cfvigil-release-linux"]), 8)
         self.assertEqual(len(platforms["cfvigil-release-windows"]), 2)
         for key in [*immutable, *mutable]:
             self.assertNotIn("RepoTicker", key)
@@ -316,8 +317,8 @@ class PublicationFixture(unittest.TestCase):
         self.assertIsNone(manifest["revision"])
         values = manifest["files"]
         self.assertEqual([(item["platform"],item["arch"],item["flavor"],item["format"]) for item in values],
-                         [("linux","x64","desktop","deb"),("linux","x64","desktop","appimage"),("windows","x64","desktop","nsis")])
-        self.assertEqual(len(values), 3)
+                         [("linux","x64","desktop","deb"),("linux","x64","desktop","appimage"),("windows","x64","desktop","nsis"),("linux","x64","desktop","tar.gz"),("linux","x64","desktop","rpm")])
+        self.assertEqual(len(values), 5)
         for item in values:
             self.assertIn(item["url"].removeprefix(release.BASE), immutable)
             self.assertEqual(item["sha256"],
@@ -385,7 +386,7 @@ class PublicationFixture(unittest.TestCase):
         self.assertEqual(seen[-2], "linux/InRelease")
         self.assertEqual(sum(k.endswith(".deb") for k in client.objects), 1)
         self.assertTrue(all(k.startswith(release.PREFIX) for k in client.objects))
-        self.assertEqual(len(client.objects), 11)
+        self.assertEqual(len(client.objects), 15)
         self.assertEqual([key for _, key, _ in client.writes][-1],
                          release.PREFIX + "latest.json")
         data = json.loads(destination.read_text(encoding="utf8"))
@@ -434,6 +435,35 @@ class PublicationFixture(unittest.TestCase):
         self.assertTrue(receipt.exists())
         self.assertEqual(seen[-1], "latest.json")
         self.assertEqual(json.loads(client.objects[release.PREFIX+"latest.json"][0])["schema"], 2)
+
+    def test_forward_optional_inventory_does_not_rewrite_or_accept_partial_prior(self):
+        immutable, _, _ = self.planned()
+        full = release.latest_manifest(immutable, VERSION, COMMIT)
+        prior = json.loads(json.dumps(full))
+        prior["files"] = [item for item in prior["files"] if item["format"] not in {"tar.gz", "rpm"}]
+        key = release.PREFIX + "latest.json"
+        same = UploadSafetyTests.FakeS3()
+        payload = json.dumps(prior).encode()
+        same.objects[key] = (payload, {"sha256": sha(payload)})
+        with self.assertRaises(ValueError):
+            self.offline_publication(client_override=same)
+        self.assertEqual(same.writes, [])
+        partial = json.loads(json.dumps(prior).replace(VERSION, "0.0.9"))
+        extra = next(item for item in full["files"] if item["format"] == "tar.gz")
+        partial["files"].append(json.loads(json.dumps(extra).replace(VERSION, "0.0.9")))
+        invalid = UploadSafetyTests.FakeS3()
+        payload = json.dumps(partial).encode()
+        invalid.objects[key] = (payload, {"sha256": sha(payload)})
+        with self.assertRaises(ValueError):
+            self.offline_publication(client_override=invalid)
+        self.assertEqual(invalid.writes, [])
+        older = UploadSafetyTests.FakeS3()
+        payload = json.dumps(prior).replace(VERSION,"0.0.9").encode()
+        older.objects[key] = (payload, {"sha256": sha(payload)})
+        _, seen, receipt = self.offline_publication(client_override=older)
+        self.assertTrue(receipt.exists())
+        self.assertEqual(seen[-1],"latest.json")
+        self.assertEqual(json.loads(older.objects[key][0]), full)
 
     def test_accepted_release_conflict_or_downgrade_blocks_writes(self):
         for case in ("newer", "wrong-commit", "changed-metadata"):

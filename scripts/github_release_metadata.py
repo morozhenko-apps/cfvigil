@@ -19,6 +19,8 @@ def body(version, note):
         note + "\n\n"
         f"Linux DEB: {BASE}linux/cfvigil_{version}_amd64.deb\n"
         f"Linux AppImage: {BASE}linux/CFVigil-{version}-linux-x64.AppImage\n"
+        f"Linux TAR.GZ: {BASE}linux/CFVigil-{version}-linux-x64.tar.gz\n"
+        f"Linux RPM: {BASE}linux/cf-vigil-{version}-1.x86_64.rpm\n"
         f"Windows installer: {BASE}windows/CFVigil-Setup-{version}-win-x64.exe\n"
         f"Flat signed APT: {BASE}linux/ (distribution ./).\n"
         f"Latest verified release manifest: {BASE}latest.json\n"

@@ -35,6 +35,8 @@ class MetadataTests(unittest.TestCase):
         self.assertEqual(self.created, 1)
         self.assertIn("Windows NSIS is unsigned.", self.row["body"])
         self.assertIn(self.note, self.row["body"])
+        self.assertIn("Linux TAR.GZ: https://download.morozhenko.com/dist/CFVigil/linux/CFVigil-1.2.3-linux-x64.tar.gz", self.row["body"])
+        self.assertIn("Linux RPM: https://download.morozhenko.com/dist/CFVigil/linux/cf-vigil-1.2.3-1.x86_64.rpm", self.row["body"])
 
     def test_conflicting_release_blocks_all_mutation(self):
         for change in ({"body": "different"}, {"draft": True},
