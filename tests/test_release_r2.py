@@ -31,7 +31,8 @@ class PublicationFixture(unittest.TestCase):
         self.bundle = root / "release"
         self.apt = root / "apt"
         names = {
-            "linux": ["cfvigil_0.1.0_amd64.deb", "CFVigil-0.1.0-linux-x64.AppImage"],
+            "linux": ["cfvigil_0.1.0_amd64.deb", "CFVigil-0.1.0-linux-x64.AppImage",
+                      "CFVigil-0.1.0-linux-x64.tar.gz", "cf-vigil-0.1.0-1.x86_64.rpm"],
             "windows": ["CFVigil-Setup-0.1.0-win-x64.exe"],
         }
         for platform, items in names.items():
@@ -131,7 +132,7 @@ class PublicationFixture(unittest.TestCase):
                                         "linux/InRelease"})
         self.assertEqual(sum(k.endswith(".deb") for k in immutable), 1)
         self.assertFalse(any(k.startswith(("apt/", "releases/")) for k in immutable))
-        self.assertEqual(len(platforms["cfvigil-release-linux"]), 4)
+        self.assertEqual(len(platforms["cfvigil-release-linux"]), 8)
         self.assertEqual(len(platforms["cfvigil-release-windows"]), 2)
         for key in [*immutable, *mutable]:
             self.assertNotIn("RepoTicker", key)
@@ -312,12 +313,12 @@ class PublicationFixture(unittest.TestCase):
         self.assertEqual(manifest["version"], VERSION)
         self.assertEqual(manifest["tag"], "v" + VERSION)
         self.assertEqual(manifest["commit"], COMMIT)
-        values = [
-            manifest["files"]["linux"]["deb"],
-            manifest["files"]["linux"]["appimage"],
-            manifest["files"]["windows"]["installer"],
-        ]
-        self.assertEqual(len(values), 3)
+        self.assertEqual(manifest["schema"], 2)
+        self.assertIsNone(manifest["revision"])
+        values = manifest["files"]
+        self.assertEqual([(item["platform"],item["arch"],item["flavor"],item["format"]) for item in values],
+                         [("linux","x64","desktop","deb"),("linux","x64","desktop","appimage"),("windows","x64","desktop","nsis"),("linux","x64","desktop","tar.gz"),("linux","x64","desktop","rpm")])
+        self.assertEqual(len(values), 5)
         for item in values:
             self.assertIn(item["url"].removeprefix(release.BASE), immutable)
             self.assertEqual(item["sha256"],
@@ -385,7 +386,7 @@ class PublicationFixture(unittest.TestCase):
         self.assertEqual(seen[-2], "linux/InRelease")
         self.assertEqual(sum(k.endswith(".deb") for k in client.objects), 1)
         self.assertTrue(all(k.startswith(release.PREFIX) for k in client.objects))
-        self.assertEqual(len(client.objects), 11)
+        self.assertEqual(len(client.objects), 15)
         self.assertEqual([key for _, key, _ in client.writes][-1],
                          release.PREFIX + "latest.json")
         data = json.loads(destination.read_text(encoding="utf8"))
@@ -401,6 +402,96 @@ class PublicationFixture(unittest.TestCase):
         self.assertEqual(seen[-1], "latest.json")
         self.assertIn(release.PREFIX + "linux/InRelease", client.objects)
         self.assertFalse(destination.exists())
+
+    def test_same_version_retry_reconciles_exact_bytes_without_writes(self):
+        client, _, destination = self.offline_publication()
+        initial = list(client.writes)
+        destination.unlink()
+        (destination.parent / "cfvigil-latest-publish.json").unlink()
+        _, _, destination = self.offline_publication(client_override=client)
+        self.assertEqual(client.writes, initial)
+        self.assertTrue(destination.exists())
+
+    def legacy_pointer(self):
+        immutable, _, _ = self.planned()
+        current = release.latest_manifest(immutable, VERSION, COMMIT)
+        files = [{k: d[k] for k in ("url", "sha256", "size")} for d in current["files"]]
+        return {"schema":1,"product":"CFVigil","version":VERSION,"tag":"v"+VERSION,"commit":COMMIT,
+                "files":{"linux":{"deb":files[0],"appimage":files[1]},"windows":{"installer":files[2]}}}
+
+    def test_same_version_legacy_pointer_is_never_rewritten(self):
+        client = UploadSafetyTests.FakeS3()
+        payload = json.dumps(self.legacy_pointer()).encode()
+        client.objects[release.PREFIX+"latest.json"] = (payload, {"sha256":sha(payload)})
+        with self.assertRaisesRegex(ValueError, "legacy latest pointer"):
+            self.offline_publication(client_override=client)
+        self.assertEqual(client.writes, [])
+
+    def test_older_legacy_pointer_advances_only_forward(self):
+        client = UploadSafetyTests.FakeS3()
+        payload = json.dumps(self.legacy_pointer()).replace(VERSION, "0.0.9").encode()
+        client.objects[release.PREFIX+"latest.json"] = (payload, {"sha256":sha(payload)})
+        _, seen, receipt = self.offline_publication(client_override=client)
+        self.assertTrue(receipt.exists())
+        self.assertEqual(seen[-1], "latest.json")
+        self.assertEqual(json.loads(client.objects[release.PREFIX+"latest.json"][0])["schema"], 2)
+
+    def test_forward_optional_inventory_does_not_rewrite_or_accept_partial_prior(self):
+        immutable, _, _ = self.planned()
+        full = release.latest_manifest(immutable, VERSION, COMMIT)
+        prior = json.loads(json.dumps(full))
+        prior["files"] = [item for item in prior["files"] if item["format"] not in {"tar.gz", "rpm"}]
+        key = release.PREFIX + "latest.json"
+        same = UploadSafetyTests.FakeS3()
+        payload = json.dumps(prior).encode()
+        same.objects[key] = (payload, {"sha256": sha(payload)})
+        with self.assertRaises(ValueError):
+            self.offline_publication(client_override=same)
+        self.assertEqual(same.writes, [])
+        partial = json.loads(json.dumps(prior).replace(VERSION, "0.0.9"))
+        extra = next(item for item in full["files"] if item["format"] == "tar.gz")
+        partial["files"].append(json.loads(json.dumps(extra).replace(VERSION, "0.0.9")))
+        invalid = UploadSafetyTests.FakeS3()
+        payload = json.dumps(partial).encode()
+        invalid.objects[key] = (payload, {"sha256": sha(payload)})
+        with self.assertRaises(ValueError):
+            self.offline_publication(client_override=invalid)
+        self.assertEqual(invalid.writes, [])
+        older = UploadSafetyTests.FakeS3()
+        payload = json.dumps(prior).replace(VERSION,"0.0.9").encode()
+        older.objects[key] = (payload, {"sha256": sha(payload)})
+        _, seen, receipt = self.offline_publication(client_override=older)
+        self.assertTrue(receipt.exists())
+        self.assertEqual(seen[-1],"latest.json")
+        self.assertEqual(json.loads(older.objects[key][0]), full)
+
+    def test_accepted_release_conflict_or_downgrade_blocks_writes(self):
+        for case in ("newer", "wrong-commit", "changed-metadata"):
+            with self.subTest(case=case):
+                client = UploadSafetyTests.FakeS3()
+                _, _, destination = self.offline_publication(client_override=client)
+                destination.unlink()
+                (destination.parent / "cfvigil-latest-publish.json").unlink()
+                key = release.PREFIX + "latest.json"
+                row = json.loads(client.objects[key][0])
+                if case == "newer":
+                    row.update(version="9.0.0", tag="v9.0.0")
+                elif case == "wrong-commit":
+                    row["commit"] = "b" * 40
+                else:
+                    # Even a valid same-version source does not authorize
+                    # replacing already-published signed metadata bytes.
+                    item = release.PREFIX + "linux/InRelease"
+                    client.objects[item] = (b"other signed data", {"sha256": sha(b"other signed data")})
+                if case != "changed-metadata":
+                    data = json.dumps(row).encode()
+                    client.objects[key] = (data, {"sha256": sha(data)})
+                before = list(client.writes)
+                with self.assertRaises(ValueError):
+                    self.offline_publication(client_override=client)
+                self.assertEqual(client.writes, before)
+                self.assertFalse(destination.exists())
+                (destination.parent / "cfvigil-latest-publish.json").unlink(missing_ok=True)
 
     def test_receipt_cannot_be_emitted_with_missing_credentials(self):
         with self.assertRaisesRegex(ValueError, "credentials"):
@@ -609,8 +700,11 @@ class UploadSafetyTests(unittest.TestCase):
                 raise AssertionError("Stream length mismatch")
             self.writes.append((Bucket, Key, options))
             self.objects[Key] = (content, options["Metadata"])
-        def get_object(self, Bucket, Key):
-            return {"Body":UploadSafetyTests.Body(self.objects[Key][0])}
+        def get_object(self, Bucket, Key, **options):
+            data = self.objects[Key][0]
+            if "IfMatch" in options and options["IfMatch"] != '"' + sha(data) + '"':
+                raise UploadSafetyTests.PreconditionFailed()
+            return {"Body":UploadSafetyTests.Body(data)}
 
     def setUp(self):
         self.temp = tempfile.TemporaryDirectory()

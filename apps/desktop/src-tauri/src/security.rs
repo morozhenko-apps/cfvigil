@@ -12,6 +12,8 @@ use crate::cloudflare::Resource;
 
 const BASE: &str = "https://api.cloudflare.com/client/v4";
 const MAX_ZONES: usize = 30;
+/// One bounded catalog read plus one analytics request per supported zone.
+pub const RESERVED_POLL_CALLS: usize = 1 + MAX_ZONES;
 const MAX_GRAPHQL_BYTES: usize = 256 * 1024;
 
 // A grouped query without dimensions returns one aggregate count per window.

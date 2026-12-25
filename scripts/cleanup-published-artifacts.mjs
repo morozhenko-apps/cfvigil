@@ -135,12 +135,79 @@ export async function deletePublishedArtifacts(receipt, token, request = fetch) 
   return removed;
 }
 
+// Production cleanup requires the exact outputs of the selected build and gate
+// jobs, in addition to the complete publisher proof and metadata acceptance.
+export async function deleteExactReleaseArtifacts(receipt, expected, token, request = fetch) {
+  validateR2Receipt(receipt);
+  const run = receipt.artifacts[0].run_id;
+  if (!token || !expected || expected.run !== run || expected.commit !== receipt.commit ||
+      expected.version !== receipt.version || expected.metadata !== "accepted") {
+    throw Error("Missing exact release cleanup authority");
+  }
+  const names = new Set([...NAMES, "cfvigil-release-manifest", "cfvigil-release-apt"]);
+  const ids = expected.ids;
+  if (!ids || Object.keys(ids).length !== names.size ||
+      [...names].some(name => !Number.isSafeInteger(ids[name]) || ids[name] < 1) ||
+      new Set(Object.values(ids)).size !== names.size) {
+    throw Error("Invalid exact release artifact IDs");
+  }
+  function select(rows) {
+    const seen = new Set();
+    const approved = [];
+    for (const artifact of rows) {
+      if (!Number.isSafeInteger(artifact.id) || artifact.id < 1 || seen.has(artifact.id)) {
+        throw Error("Invalid artifact inventory");
+      }
+      seen.add(artifact.id);
+      if (!names.has(artifact.name)) {
+        if (Object.values(ids).includes(artifact.id)) throw Error("Unexpected artifact name");
+        continue;
+      }
+      if (ids[artifact.name] !== artifact.id || artifact.workflow_run?.id !== run ||
+          artifact.workflow_run?.head_sha !== receipt.commit) {
+        throw Error("Artifact identity differs from the frozen release");
+      }
+      approved.push(artifact.id);
+    }
+    return approved;
+  }
+  const approved = select(await listRunArtifacts(run, token, request));
+  let removed = 0;
+  for (const id of approved) {
+    const response = await request(
+      "https://api.github.com/repos/" + REPO + "/actions/artifacts/" + id,
+      {method:"DELETE", headers:{Authorization:"Bearer " + token, Accept:"application/vnd.github+json"}}
+    );
+    if (response.status !== 204) throw Error("GitHub Actions artifact cleanup failed");
+    removed++;
+    if (select(await listRunArtifacts(run, token, request)).includes(id)) {
+      throw Error("Deleted artifact remains in GitHub Actions listing");
+    }
+  }
+  if (select(await listRunArtifacts(run, token, request)).length !== 0) {
+    throw Error("Selected release artifacts remain");
+  }
+  return removed;
+}
+
 async function main() {
   if (process.argv.length !== 4 || process.argv[2] !== "--verified-receipt") {
     throw Error("Usage: node scripts/cleanup-published-artifacts.mjs --verified-receipt PATH");
   }
   const receipt = JSON.parse(readFileSync(process.argv[3], "utf8"));
-  const removed = await deletePublishedArtifacts(receipt, process.env.GH_TOKEN);
+  const expected = {
+    run: Number(process.env.GITHUB_RUN_ID),
+    commit: process.env.GITHUB_SHA,
+    version: process.env.VERSION,
+    metadata: process.env.METADATA_ACCEPTANCE,
+    ids: {
+      "cfvigil-release-linux": Number(process.env.LINUX_ID),
+      "cfvigil-release-windows": Number(process.env.WINDOWS_ID),
+      "cfvigil-release-manifest": Number(process.env.MANIFEST_ID),
+      "cfvigil-release-apt": Number(process.env.APT_ID)
+    }
+  };
+  const removed = await deleteExactReleaseArtifacts(receipt, expected, process.env.GH_TOKEN);
   console.log("CFVigil: removed " + removed + " temporary GitHub archives after R2 readback");
 }
 if (process.argv[1] && path.resolve(process.argv[1]) === fileURLToPath(import.meta.url)) {

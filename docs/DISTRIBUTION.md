@@ -8,11 +8,76 @@ The release version is consistent across the Rust package, its lockfile and the 
 
 Release files are grouped by **platform only**. Linux's flat APT index and signed metadata live next to its DEB. A small `latest.json` document points download clients to the approved immutable files instead of maintaining second copies with `latest` filenames. The optional addition of another desktop platform follows the same principle.
 
+## Native AppStream metadata
+
+Ship one upstream `com.morozhenko.cfvigil.metainfo.xml` for native software-center discovery with the next DEB/AppImage candidate. Preserve the existing application identity, `CFVigil.desktop`, executable and truthful tray-led read-only functionality. A release version bump must update the corresponding AppStream release entry. Keep the latest AppStream entry, Cargo lock, bundle version and release notes aligned; fixtures that read current metadata must use the current candidate version, not a historic version. Validate the component offline, compare actual bundle bytes without executing the AppImage, and propagate the exact metadata and mode to the derived TAR.GZ/RPM and eligible downstream recipes. Existing published bytes and legacy archive verification remain unchanged; no Flathub manifest, store submission, new supported platform, or Snap runtime acceptance is implied.
+
+## Additional Linux format candidates
+
+The existing marker-gated development package job builds DEB and AppImage
+once and derives an x86_64 TAR.GZ and RPM from the same checksum-verified DEB.
+The archive includes the original binary, launcher, icon and Tauri-bundled
+private GStreamer asset plugin, Apache LICENSE and NOTICE, and a rootless
+launcher that exposes the private plugin directory. The RPM uses the canonical `cf-vigil`
+package identity, keeps exact application bytes and automatic versioned ELF
+requirements, and installs the license and notice without package scriptlets.
+Use the shared offline package conformance reader and fixtures. Verify the
+exact payload, including README and notice bytes, and add all four descriptors to the
+unpublished candidate inventory; upload only those files and checksums for
+one day. Unexpected content, missing dependencies or changed bytes fail closed.
+
+This is not a new official delivery target. The current public manifest and
+protected publication pipeline remain unchanged. The hosted development
+candidate job checks native install, loader/symbol dependencies, same-version
+reinstall and removal in pinned Fedora 45 and openSUSE Tumbleweed containers.
+Only the verified unsigned local candidate is exempt from a local signature
+check; repository signature checks remain enabled. A failed distro transaction
+blocks acceptance but retains already verified candidate files for one day.
+Graphical launch and a real previous-version upgrade remain separate gates. Revert the candidate-only implementation and
+its contract independently; existing DEB/AppImage and APT delivery are retained.
+
+The native RPM transaction runs on GitHub-hosted dev candidates and the exact-version tag-push release workflow after main-head admission; arbitrary branches, mismatched tags and non-release tag workflows remain refused. The shared native RPM transaction gate uses the official Fedora 45 Linux amd64 image pinned by manifest digest. The old immutable image became unavailable before the transaction could start; the replacement official manifest and config identity were independently verified. Keep the existing Fedora major, signatures, RPM checks and separate Tumbleweed gate. This is a runner prerequisite repair, not proof of package installation. See [Security's distribution plan](https://github.com/morozhenko-apps/security/blob/dev/plans/DISTRIBUTION.md).
+
+The same admitted archive and checksum feed local COPR and OBS source-RPM recipes and the AUR package recipe. Validate the real source RPM and exact source inventory, the AUR package staging, and the isolated native Arch install, reinstall, ownership and removal. The common recipe readers retain historical archive compatibility and propagate the current upstream AppStream bytes exactly. Recipe verification is offline/prepublication; no provider credentials, submission or release pointer changes are introduced. Revert the candidate recipe gates independently of the established DEB/AppImage and APT delivery.
+
 ## Signed Linux repository
 
 APT consumes a flat `./` repository with `Packages`, `Packages.gz`, a signed `InRelease` and a public keyring. The indexes must reference exactly the validated DEB. Their SHA-256 entries, gzip contents, package identity, architecture and binary checksums must be consistent. Missing metadata, mismatched signatures or package identity failures stop publication; signature enforcement is never bypassed.
 
 The signing workflow imports only an appropriate signing subkey, not a full private primary key. Private key provisioning, account credentials and emergency rotation procedures belong in the owner's private operational records, **not in this public repository**.
+
+## Confined Snap credential pilot
+
+A separate Linux-only `snap-portal` build feature uses libsecret (minimum
+system version 0.20.5) with the per-application Secret portal. Build it only
+for a strictly confined Snap; the standard DEB, AppImage and Windows
+credential integrations and identities stay unchanged. The Snap launcher
+must select the encrypted file backend, keep its data in the Snap's
+revision-independent private data directory, and reject libsecret test
+overrides. The Snap needs the desktop portal interface, not unrestricted
+password-manager access. Missing or unavailable portal storage remains an
+explicit credential error; no plaintext or host keyring fallback and no
+automatic migration of native credentials. A user connects afresh inside
+the Snap. Confirm writes and removal by readback and preserve the existing
+fail-closed account switch. This feature is not an enabled delivery target:
+source checks are separate from an actual confined build, portal isolation,
+upgrade, removal, and store acceptance. An isolated Ubuntu 24.04 candidate
+workflow builds the locked desktop source with `snap-portal`, stages only the
+verified x86_64 executable and approved app assets, and packs a strictly
+confined core24 development Snap. The candidate version comes from the same
+checked Cargo/Tauri metadata. The packer verifies the final metadata,
+permitted interfaces and exact staged bytes before producing a one-day
+unsigned package/checksum artifact. The GNOME extension creates one configure
+hook for desktop font integration; accept only its desktop plug and specific
+font command chain, and reject other hooks and all slots. No store credentials, upload or release
+manifest are involved. The launcher scopes HOME and XDG configuration to
+the revision user directory so the existing opt-in login registration creates
+the `CFVigil.desktop` file consumed by snapd; snapd starts the confined
+command wrapper, never the unconfined binary. Credential data stays in the
+revision-independent private directory. Verify login registration, tray,
+portal isolation and installed lifecycle on a disposable desktop before
+enabling delivery. Revert the candidate recipe, workflow and launcher changes
+independently of existing native formats.
 
 ## Publication boundaries
 
@@ -23,6 +88,35 @@ The publisher validates source provenance and both platform bundles before uploa
 Public verification requests must identify the CFVigil release verifier with a descriptive `User-Agent`. They use ordinary unauthenticated GET requests and stream the complete response; a successful HTTP status alone never replaces length and SHA-256 verification. Client identification must not impersonate a browser or require disabling download security controls.
 
 Temporary CI artifacts may be deleted only after the complete public readback receipt is verified. GitHub Releases carry explanatory metadata, not duplicated installers. The website must reject malformed or unavailable release pointers rather than invent a download URL.
+
+The next authorized forward release uses common public manifest schema 2 with
+exact DEB, AppImage, verified DEB-derived TAR.GZ and RPM, and NSIS installer
+descriptors, including size and SHA-256. The tag release derives both additional
+formats using the existing candidate builders, seals their exact inventory and
+verifies native RPM transactions before its aggregate gate. Legacy schema 1 and
+prior schema 2 without these formats remain read-only; never rewrite accepted
+same-version metadata. Signed APT and package paths remain unchanged.
+
+## Shared release transport
+
+Preserve the tag-only protected environment, dedicated APT subkey, conditional
+R2 writes and existing download paths. Both required native package lanes must
+succeed before a read-only gate verifies the exact candidate IDs, package
+bytes, checksums and version-bound English notes. One immutable temporary
+manifest binds the tag, source revision, selected platforms, run ID and file
+digests. Delivery rechecks that manifest before any provider mutation. Temporary
+package and manifest transport expires after one day.
+
+Use `release/notes.json` with the exact version and one English user-facing
+note (1–500 Unicode characters). Keep existing installer/download links and
+unsigned-Windows disclosure as separate mandatory distribution metadata.
+Reconcile an existing text-only GitHub Release without overwriting conflicting
+metadata. Cleanup is the final stage, after R2 public byte readback and GitHub
+Release metadata readback; use exact run-owned IDs rather than artifact names
+alone. Keep signing keys, credentials and diagnostic files out of transport.
+Verify offline manifest, retry, metadata and cleanup refusal cases before
+accepting the workflow changes; native and live provider acceptance remain
+separate. Signing and publication run in separate protected jobs. Transfer only the four public signed APT metadata files with exact digest and artifact ID; restore the already verified DEB locally without transferring a duplicate. Retry only against the original frozen snapshot; a committed same-version pointer requires exact readback without writes, and conflicting or newer provider state blocks publication. If temporary inputs have expired, do not regenerate accepted release bytes; reconcile the provider and escalate unresolved state before another authorized release. Roll back only the scoped source changes, not published assets.
 
 ## Failed-publication recovery
 
@@ -62,21 +156,86 @@ requires their reviewed tips to match before tagging. It also inspects existing
 release-environment controls. Equality cannot establish CI or owner approval;
 required exact-source verification and tag authorization remain independent.
 
-## Build toolchain maintenance integration
+## CI toolchain maintenance
 
-The owner approved a scoped integration of the already validated maintenance into the current release branch through a reviewable PR. This authorization supersedes ordinary temporary-branch restrictions for this integration only. Build/CI tool versions change; application behavior, public contracts, data, credentials and immutable release identities remain unchanged. Upstream Actions keep their supported internal runtime; project Node tooling uses the exact maintained LTS pin.
+Scope: refresh maintained GitHub Actions implementations while preserving existing
+permissions, triggers, runner routing, cache intent and release/publication gates.
+JavaScript action internals use supported Node24; this is distinct from project Node.
+Project development/build/test tooling targets exact Node26.13.0 LTS. Update
+active pins and exact-version source guards together; compatible broader engine
+floors and immutable historical receipts remain unchanged. Keep Linux libatomic
+prerequisites where Node26 runs in a minimal container.
 
-Plan:
+Maintained action targets:
 
-- [x] Inspect current release source, owning instructions, prior maintenance evidence and deployment triggers. Start from the current release head to preserve its unique commits.
-- [x] Record this plan before executable edits, with documentation and executable changes committed separately.
-- [x] Apply only the reviewed Actions, Node and required compatibility/security corrections; adapt references to existing release workflows. Exclude unrelated accumulated development work.
-- [x] Review complete diff and source invariants, run applicable final stable checks once, and reuse previous suite evidence only with exact source/lock equivalence. Keep native/store and release-only acceptance separate.
-- [ ] Create the scoped PR; integrate only after its exact-head required checks and existing production-admission conditions pass. Preserve concurrent release changes and never bypass branch protection.
+- `Swatinem/rust-cache`: `v2.9.3` (`d1527c8f67ef9af357290475d4af4b0fab8f12e0`).
+- `actions/checkout`: `v7.0.1` (`3d3c42e5aac5ba805825da76410c181273ba90b1`).
+- `actions/download-artifact`: `v8.0.2` (`9000827ccba6bdab643e8b6fd33ac0654aef8333`).
+- `actions/upload-artifact`: `v7.0.2` (`cf430e030ddbb5b0abf93d22962f4752f3646cd9`).
 
-Rollback uses an ordinary revert of the scoped maintenance commits; no tag movement, resource recreation or provider/data rollback is part of this task. Existing automatic Git deployment ownership and triggers are preserved. A source/PR pass alone does not establish effective production Node or native/store acceptance.
+Milestones:
 
-Validation result: PASS. Source review preserves workflow events, permission/runner/release conditions and existing release-side commits. Executable source/lock bytes match the previously validated development maintenance, excluding explicitly reviewed documentation, workflow and non-executable housekeeping differences; its complete consumer-suite evidence remains applicable. New source contracts and diff checks were executed on this release-based branch. Remote PR/release results are tracked separately and are not implied by local checks.
+- [x] Read current source, agent/CI owners, permanent refs and concurrent work.
+- [x] Record scope, compatibility decisions, validation and rollback before code.
+- [x] Apply scoped action/toolchain and directly related source-contract changes.
+- [x] Execute applicable stable checks once at the final gate; report separate
+  known-flaky/stability outcomes and unexecuted native/provider gates.
+- [x] Record the final local source/verification boundary and remaining blockers.
+- [ ] Complete exact-source remote CI and the separately authorized release process.
 
-- `python3 -m unittest discover -s tests -v` — exit0 (STABLE_SOURCE).
-- `git diff --check 4e7d107f184469222429edebd308ac610b0c7382` — exit0 (STABLE_SOURCE).
+Planned validation:
+
+- Parse all affected workflow YAML and verify maintained action SHA/runtime identities.
+- Review diffs and preserve permissions, events, routing, signing/publication admission,
+  artifact names/paths and existing non-Node SDK versions.
+- `Existing source-contract suites: tests/test_ci_policy.py`.
+- `node --test tests/*.test.mjs`.
+- `python3 -m unittest discover -s tests -v (offline source/distribution contracts)`.
+
+Risk and rollback: action majors may change auth/cache/artifact or build-wrapper
+behavior; Node-major transitions require the existing tooling checks. Revert the
+scoped executable commit and its documentation update separately if needed. This
+maintenance does not authorize protected-branch promotion, tags, store upload,
+runner changes or cloud deployment. Native/device/provider acceptance remains
+independent of local checks. No architecture or application contract changes.
+
+### Local execution outcome
+
+Applicable local source/tooling gates completed successfully.
+Remote CI, protected release-branch promotion, native/provider/store acceptance and production deployment are not established by this local execution.
+
+Node26.13.0 with bundled npm11.20.0 was used. Non-Node SDK versions were preserved. Application dependency versions were preserved; any required test-tool compatibility correction is documented separately.
+
+Executed commands (paths are relative to this repository; glob notation abbreviates the recorded expanded file list):
+
+- `python3 -m unittest discover -s tests -v` — exit `0` (STABLE_SOURCE).
+- `node --test 'tests/*.test.mjs'` — exit `0` (STABLE_NODE).
+
+Publication boundary: dev maintenance may be shared with these exact outcomes. Failed gates block completion/release. Main/master, accepted tags, deployment configuration and store identities remain outside this maintenance publication. Rollback uses ordinary reverts of the separate executable commits and this documentation receipt.
+
+## Independent COPR preparation
+
+The product-owned `copr-release.yml` accepts an explicit completed protected
+tag release run, verifies the canonical public schema 2 pointer and exact
+published x86-64 TAR.GZ identity, and builds/reads back its source RPM. The
+first stage is read-only except for a one-day Actions artifact containing the
+verified SRPM, checksum and minimal prepared-not-submitted receipt. It cannot
+publish to COPR or modify the primary release, and requires no provider
+credentials. An existing legacy release or a release missing the verified
+TAR.GZ must be refused, not reconstructed from a development candidate.
+
+The separately protected first writer is manual and disabled by default. It
+requires the reviewed main ref, explicit first-submit selection, an enabled
+submission switch and the protected COPR environment. It consumes only the
+exact prepared artifact ID and SRPM SHA, rechecks current release provenance and
+an empty exact provider project, sends once and reads back the build identity.
+An ambiguous submission is never retried automatically. The independent
+read-only status step reports missing, pending, failed, built-unverified or
+unknown; this is not repository visibility. COPR is not an enabled public
+channel until provider repository readback and native acceptance succeed.
+Later automatic dispatch and version updates require the verified first
+submission and explicit version-reconciliation contract. Expect and reconcile each
+enabled store independently against its actual version; a missing workflow,
+failed build or delayed provider acceptance is not implicit success. Preserve
+the verified direct hub and existing signing. See the [common distribution
+contract](https://github.com/morozhenko-apps/security/blob/dev/docs/RELEASE_CONTRACT.md#multi-channel-distribution-and-public-download-metadata).

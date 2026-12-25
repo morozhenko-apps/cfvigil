@@ -1,0 +1,140 @@
+name: COPR independent release delivery
+on:
+  workflow_dispatch:
+    inputs:
+      release_run_id:
+        description: Completed verified tag release workflow run ID
+        required: true
+        type: string
+      submit_first:
+        description: Submit the first prepared source RPM to the protected empty COPR project
+        required: false
+        type: boolean
+        default: false
+permissions:
+  contents: read
+  actions: read
+concurrency:
+  group: copr-release-${{ github.repository }}
+  cancel-in-progress: false
+jobs:
+  prepare:
+    name: Prepare verified source RPM (no provider submission)
+    runs-on: ubuntu-24.04
+    timeout-minutes: 20
+    outputs:
+      artifact_id: ${{ steps.transfer.outputs.artifact-id }}
+      srpm_sha256: ${{ steps.admit.outputs.srpm_sha256 }}
+      version: ${{ steps.admit.outputs.version }}
+    steps:
+      - name: Require authorized source and explicit first submission switch
+        env:
+          SUBMIT_FIRST: ${{ inputs.submit_first }}
+          SUBMISSION_ENABLED: ${{ vars.COPR_SUBMISSION_ENABLED }}
+        run: |
+          set -Eeuo pipefail
+          [[ "$GITHUB_REF" == refs/heads/main || "$GITHUB_REF" == refs/heads/dev ]]
+          if [[ "$SUBMIT_FIRST" == true ]]; then
+            [[ "$GITHUB_REF" == refs/heads/main && "$SUBMISSION_ENABLED" == true ]] || { echo 'COPR first submission is not enabled on this protected ref' >&2; exit 1; }
+          fi
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # actions/checkout@v7.0.1
+        with:
+          persist-credentials: false
+      - name: Install native source RPM tools
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends rpm
+      - name: Admit exact published release and prepare SRPM
+        id: admit
+        env:
+          GH_TOKEN: ${{ github.token }}
+          RELEASE_RUN_ID: ${{ inputs.release_run_id }}
+        run: |
+          set -Eeuo pipefail
+          OUT="$RUNNER_TEMP/copr-prepared"
+          mkdir -m 700 "$OUT"
+          python3 scripts/copr_release_admission.py --product CFVigil \
+            --repository "$GITHUB_REPOSITORY" --run-id "$RELEASE_RUN_ID" \
+            --template packaging/rpm/cf-vigil.spec --output "$OUT"
+          SHA=$(jq -er '.srpm.sha256' "$OUT/copr-prepared.json")
+          VERSION=$(jq -er '.version' "$OUT/copr-prepared.json")
+          [[ "$SHA" =~ ^[a-f0-9]{64}$ && "$VERSION" =~ ^(0|[1-9][0-9]*)\.(0|[1-9][0-9]*)\.(0|[1-9][0-9]*)$ ]]
+          printf 'srpm_sha256=%s\nversion=%s\n' "$SHA" "$VERSION" >> "$GITHUB_OUTPUT"
+      - name: Retain verified source package only
+        id: transfer
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # actions/upload-artifact@v7.0.2
+        with:
+          name: copr-prepared-not-submitted
+          path: |
+            ${{ runner.temp }}/copr-prepared/cf-vigil-*-1.copr.src.rpm
+            ${{ runner.temp }}/copr-prepared/cf-vigil-*-1.copr.src.rpm.sha256
+            ${{ runner.temp }}/copr-prepared/copr-prepared.json
+          if-no-files-found: error
+          retention-days: 1
+      - name: Clean exact preparation workspace
+        if: always()
+        run: |
+          set -Eeuo pipefail
+          OUT="$RUNNER_TEMP/copr-prepared"
+          if [[ -d "$OUT" && ! -L "$OUT" ]]; then
+            rm -f -- "$OUT"/cf-vigil-*-1.copr.src.rpm "$OUT"/cf-vigil-*-1.copr.src.rpm.sha256 "$OUT"/copr-prepared.json
+            rmdir "$OUT"
+          fi
+          test ! -e "$OUT" && test ! -L "$OUT"
+
+  submit-first:
+    name: Submit first verified SRPM (not publication)
+    needs: prepare
+    if: inputs.submit_first && github.ref == 'refs/heads/main' && vars.COPR_SUBMISSION_ENABLED == 'true'
+    environment: copr-release
+    runs-on: ubuntu-24.04
+    timeout-minutes: 10
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # actions/checkout@v7.0.1
+        with:
+          persist-credentials: false
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # actions/download-artifact@v8.0.2
+        with:
+          artifact-ids: ${{ needs.prepare.outputs.artifact_id }}
+          path: ${{ runner.temp }}/copr-admitted
+          merge-multiple: true
+      - name: Submit exact first source package once and read build identity
+        env:
+          GH_TOKEN: ${{ github.token }}
+          COPR_LOGIN: ${{ secrets.COPR_LOGIN }}
+          COPR_TOKEN: ${{ secrets.COPR_TOKEN }}
+          RELEASE_RUN_ID: ${{ inputs.release_run_id }}
+          EXPECTED_SHA: ${{ needs.prepare.outputs.srpm_sha256 }}
+        run: |
+          set -Eeuo pipefail
+          python3 scripts/copr_first_provider.py first-submit --product CFVigil \
+            --repository "$GITHUB_REPOSITORY" --run-id "$RELEASE_RUN_ID" \
+            --directory "$RUNNER_TEMP/copr-admitted" --expected-sha "$EXPECTED_SHA" \
+            --template packaging/rpm/cf-vigil.spec
+      - name: Clean exact admitted artifact workspace
+        if: always()
+        run: |
+          set -Eeuo pipefail
+          OUT="$RUNNER_TEMP/copr-admitted"
+          if [[ -d "$OUT" && ! -L "$OUT" ]]; then
+            rm -f -- "$OUT"/cf-vigil-*-1.copr.src.rpm "$OUT"/cf-vigil-*-1.copr.src.rpm.sha256 "$OUT"/copr-prepared.json
+            rmdir "$OUT"
+          fi
+          test ! -e "$OUT" && test ! -L "$OUT"
+  status:
+    name: Read authoritative COPR build state (not repository visibility)
+    needs: [prepare, submit-first]
+    if: always() && needs.prepare.result == 'success'
+    runs-on: ubuntu-24.04
+    timeout-minutes: 5
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # actions/checkout@v7.0.1
+        with:
+          persist-credentials: false
+      - name: Check provider state for exact expected version
+        env:
+          VERSION: ${{ needs.prepare.outputs.version }}
+        run: |
+          set -Eeuo pipefail
+          RESULT=$(python3 scripts/copr_first_provider.py status --product CFVigil --version "$VERSION")
+          printf 'COPR provider build state (repository visibility not verified):\n```json\n%s\n```\n' "$RESULT" >> "$GITHUB_STEP_SUMMARY"

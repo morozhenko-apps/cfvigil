@@ -20,7 +20,11 @@ test("Mode B identity: product, executable, package and main bundle agree",()=>{
   assert.equal(tauri.productName,"CFVigil");
   assert.equal(tauri.identifier,"com.morozhenko.cfvigil");
   assert.match(cargo,/^\[package\]\s*\nname = "cfvigil"\s*$/m);
-  assert.match(lock,/^\[\[package\]\]\s*\nname = "cfvigil"\s*\nversion = "1\.0\.0"/m);
+  const packageVersion=cargo.match(/^version = "([^"]+)"$/m)?.[1];
+  assert.match(packageVersion,/^[0-9]+\.[0-9]+\.[0-9]+$/);
+  assert.equal(tauri.version,packageVersion);
+  const versions=[...lock.matchAll(/^\[\[package\]\]\s*\nname = "cfvigil"\s*\nversion = "([^"]+)"$/gm)].map(match=>match[1]);
+  assert.deepEqual(versions,[packageVersion]);
   assert.doesNotMatch(cargo,/cfvigil-desktop/);
   assert.doesNotMatch(lock,/name = "cfvigil-desktop"/);
 });
@@ -61,6 +65,13 @@ test("Mode B identity: installed package name and download URLs remain backward-
   assert.match(linux,/Icon= must be a safe themed icon name/);
   assert.match(linux,/name !== "cfvigil"/);
   assert.match(windows,/CFVigil-Setup-\$\{version\}-win-x64\.exe/);
-  assert.match(release,/download\.morozhenko\.com\/dist\/CFVigil\//);
-  assert.doesNotMatch(release,/dist\/CFVigilDesktop/);
+  const publisher=read("scripts/r2_release.py");
+  const metadata=read("scripts/github_release_metadata.py");
+  assert.match(release,/scripts\/github_release_metadata\.py/);
+  assert.match(publisher,/PREFIX = "dist\/CFVigil\/"/);
+  assert.match(publisher,/BASE = "https:\/\/download\.morozhenko\.com\/" \+ PREFIX/);
+  assert.match(metadata,/from r2_release import VERSION, BASE/);
+  assert.match(metadata,/\{BASE\}linux\/cfvigil_\{version\}_amd64\.deb/);
+  assert.match(metadata,/\{BASE\}windows\/CFVigil-Setup-\{version\}-win-x64\.exe/);
+  assert.doesNotMatch(release+publisher+metadata,/dist\/CFVigilDesktop/);
 });
