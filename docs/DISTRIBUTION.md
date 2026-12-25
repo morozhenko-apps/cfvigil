@@ -115,7 +115,15 @@ metadata. Cleanup is the final stage, after R2 public byte readback and GitHub
 Release metadata readback; use exact run-owned IDs rather than artifact names
 alone. Require all five published packages and their checksum sidecars in the
 receipt, including Linux TAR.GZ and RPM; the producer-to-cleanup contract is
-verified offline before release. Keep signing keys, credentials and diagnostic files out of transport.
+verified offline before release. A successful artifact DELETE can precede
+GitHub's eventual run-list update. Confirm each exact artifact ID independently
+with authenticated GET: only HTTP 404 proves absence. A fresh, fully validated
+run listing may retain only the exact already-confirmed stale entries; any
+remaining unconfirmed selected ID or identity mismatch fails cleanup. A 404
+DELETE on retry is idempotent only after the same exact GET confirmation.
+Never repeat a DELETE after its response, wait for an arbitrary listing delay,
+or treat an inconclusive direct read as success. Keep signing keys, credentials
+and diagnostic files out of transport.
 Verify offline manifest, retry, metadata and cleanup refusal cases before
 accepting the workflow changes; native and live provider acceptance remain
 separate. Signing and publication run in separate protected jobs. Transfer only the four public signed APT metadata files with exact digest and artifact ID; restore the already verified DEB locally without transferring a duplicate. Retry only against the original frozen snapshot; a committed same-version pointer requires exact readback without writes, and conflicting or newer provider state blocks publication. If temporary inputs have expired, do not regenerate accepted release bytes; reconcile the provider and escalate unresolved state before another authorized release. Roll back only the scoped source changes, not published assets.
