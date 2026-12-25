@@ -10,7 +10,7 @@ SCRIPT = Path(__file__).resolve().parents[1] / "scripts/rpm_native_acceptance.sh
 class NativeRpmAcceptanceContract(unittest.TestCase):
     def run_script(self, args, **env):
         base = os.environ.copy()
-        for name in ("GITHUB_ACTIONS", "RUNNER_ENVIRONMENT", "GITHUB_REF", "RPM_ACCEPTANCE_CONTAINER"):
+        for name in ("GITHUB_ACTIONS", "RUNNER_ENVIRONMENT", "GITHUB_REF", "GITHUB_EVENT_NAME", "GITHUB_WORKFLOW_REF", "RPM_ACCEPTANCE_CONTAINER"):
             base.pop(name, None)
         return subprocess.run(["bash", str(SCRIPT), *args], env=base | env, text=True, capture_output=True)
 
@@ -23,7 +23,7 @@ class NativeRpmAcceptanceContract(unittest.TestCase):
             with self.subTest(env=env):
                 result = self.run_script(["repoticker", "1.1.1", "/tmp"], **env)
                 self.assertNotEqual(result.returncode, 0)
-                self.assertIn("GitHub-hosted dev candidate job only", result.stderr)
+                self.assertIn("GitHub-hosted dev candidate or exact tagged release job only", result.stderr)
 
     def test_invalid_product_and_version_refused_before_docker(self):
         env = {"GITHUB_ACTIONS": "true", "RUNNER_ENVIRONMENT": "github-hosted", "GITHUB_REF": "refs/heads/dev"}
@@ -33,6 +33,23 @@ class NativeRpmAcceptanceContract(unittest.TestCase):
                 result = self.run_script(args, **env)
                 self.assertNotEqual(result.returncode, 0)
                 self.assertIn(reason, result.stderr)
+
+    def test_exact_tag_release_admission_and_denials(self):
+        env = {"GITHUB_ACTIONS": "true", "RUNNER_ENVIRONMENT": "github-hosted",
+               "GITHUB_REF": "refs/tags/v1.2.3", "GITHUB_EVENT_NAME": "push",
+               "GITHUB_WORKFLOW_REF": "morozhenko-apps/cfvigil/.github/workflows/protected-release.yml@refs/tags/v1.2.3"}
+        # Invalid product proves the admitted tag reaches the normal input gate,
+        # without calling Docker or using an actual candidate directory.
+        result = self.run_script(["invalid-product", "1.2.3", "/tmp"], **env)
+        self.assertIn("unsupported package identity", result.stderr)
+        for override in ({"GITHUB_EVENT_NAME": "workflow_dispatch"},
+                         {"GITHUB_REF": "refs/tags/v1.2.4"},
+                         {"GITHUB_WORKFLOW_REF": "morozhenko-apps/cfvigil/.github/workflows/other.yml@refs/tags/v1.2.3"},
+                         {"RUNNER_ENVIRONMENT": "self-hosted"}):
+            with self.subTest(override=override):
+                result = self.run_script(["cf-vigil", "1.2.3", "/tmp"], **(env | override))
+                self.assertNotEqual(result.returncode, 0)
+                self.assertIn("GitHub-hosted dev candidate or exact tagged release job only", result.stderr)
 
     def test_inside_entry_requires_container_marker(self):
         result = self.run_script(["--inside", "fedora", "repoticker", "1.1.1", "a" * 64])

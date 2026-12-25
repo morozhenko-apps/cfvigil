@@ -102,7 +102,10 @@ if [[ ${1:-} == --inside ]]; then
   exit
 fi
 
-[[ ${GITHUB_ACTIONS:-} == true && ${RUNNER_ENVIRONMENT:-} == github-hosted && ${GITHUB_REF:-} == refs/heads/dev ]] || refuse 'GitHub-hosted dev candidate job only'
+[[ ${GITHUB_ACTIONS:-} == true && ${RUNNER_ENVIRONMENT:-} == github-hosted ]] || refuse 'GitHub-hosted dev candidate or exact tagged release job only'
+[[ ${GITHUB_REF:-} == refs/heads/dev || ( ${GITHUB_EVENT_NAME:-} == push && ${GITHUB_REF:-} == "refs/tags/v${2:-}" &&
+      ${GITHUB_WORKFLOW_REF:-} == "morozhenko-apps/cfvigil/.github/workflows/protected-release.yml@${GITHUB_REF:-}" ) ]] ||
+  refuse 'GitHub-hosted dev candidate or exact tagged release job only'
 [[ $# == 3 ]] || refuse 'expected package, version and candidate directory'
 package=$1 version=$2 directory=$3
 product_paths "$package"
