@@ -4,6 +4,7 @@ import hashlib
 import io
 import json
 import sys
+import subprocess
 import tempfile
 from types import ModuleType
 import unittest
@@ -120,6 +121,26 @@ class PublicationFixture(unittest.TestCase):
     def planned(self):
         with patch.object(release.subprocess, "run"):
             return release.source_map(self.bundle, self.apt, VERSION, COMMIT)
+
+    def test_publisher_platform_inventory_matches_cleanup_receipt_contract(self):
+        immutable, _, platforms = self.planned()
+        def record(key, body):
+            return {"url": release.BASE + key, "sha256": sha(body),
+                    "size": len(body), "readback_sha256": sha(body),
+                    "readback_size": len(body), "readback_status": 200}
+        receipt = {"schema": 1, "product": "CFVigil", "base_url": release.BASE,
+                   "version": VERSION, "commit": COMMIT,
+                   "latest": record("latest.json", b"fixture pointer"),
+                   "artifacts": [{"name": name, "run_id": 51,
+                                  "files": [record(key, immutable[key].read_bytes())
+                                            for key in sorted(keys)]}
+                                 for name, keys in platforms.items()]}
+        root = Path(__file__).resolve().parents[1]
+        subprocess.run(["node", "--input-type=module", "-e",
+                        "import {readFileSync} from 'node:fs';"
+                        "import {validateR2Receipt} from './scripts/cleanup-published-artifacts.mjs';"
+                        "validateR2Receipt(JSON.parse(readFileSync(0,'utf8')));"],
+                       cwd=root, input=json.dumps(receipt), text=True, check=True)
 
     def test_isolated_exact_source_map_contains_signed_apt_and_release_files(self):
         immutable, mutable, platforms = self.planned()
