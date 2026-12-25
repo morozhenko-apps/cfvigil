@@ -212,3 +212,21 @@ Executed commands (paths are relative to this repository; glob notation abbrevia
 - `node --test 'tests/*.test.mjs'` — exit `0` (STABLE_NODE).
 
 Publication boundary: dev maintenance may be shared with these exact outcomes. Failed gates block completion/release. Main/master, accepted tags, deployment configuration and store identities remain outside this maintenance publication. Rollback uses ordinary reverts of the separate executable commits and this documentation receipt.
+
+## Independent COPR preparation
+
+The product-owned `copr-release.yml` accepts an explicit completed protected
+tag release run, verifies the canonical public schema 2 pointer and exact
+published x86-64 TAR.GZ identity, and builds/reads back its source RPM. The
+first stage is read-only except for a one-day Actions artifact containing the
+verified SRPM, checksum and minimal prepared-not-submitted receipt. It cannot
+publish to COPR or modify the primary release, and requires no provider
+credentials. An existing legacy release or a release missing the verified
+TAR.GZ must be refused, not reconstructed from a development candidate.
+
+COPR is not an enabled public channel until its separately protected writer,
+provider readback and native acceptance succeed. Expect and reconcile each
+enabled store independently against its actual version; a missing workflow,
+failed build or delayed provider acceptance is not implicit success. Preserve
+the verified direct hub and existing signing. See the [common distribution
+contract](https://github.com/morozhenko-apps/security/blob/dev/docs/RELEASE_CONTRACT.md#multi-channel-distribution-and-public-download-metadata).
