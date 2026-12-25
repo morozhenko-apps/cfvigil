@@ -89,9 +89,10 @@ test("cleanup deletes only matching artifacts and independently confirms removal
     const list=url.match(/\/actions\/runs\/(\d+)\/artifacts\?/);
     if(list)return {status:200,json:async()=>({artifacts:items.get(Number(list[1]))})};
     const del=url.match(/\/actions\/artifacts\/(\d+)$/);
-    assert.equal(options.method,"DELETE");
     assert.ok(del);
     const id=Number(del[1]);
+    if(options.method==="GET")return {status:[...items.values()].flat().some(a=>a.id===id)?200:404};
+    assert.equal(options.method,"DELETE");
     deleted.push(id);
     for(const [run,arr] of items) items.set(run,arr.filter(a=>a.id!==id));
     return {status:204};
@@ -343,6 +344,7 @@ test("exact release cleanup requires frozen IDs and accepted metadata", async()=
       deleted.push(id); rows=rows.filter(a=>a.id!==id);
       return {status:204};
     }
+    if(options.method==="GET")return {status:rows.some(a=>a.id===Number(url.split("/").pop()))?200:404};
     return {status:200,json:async()=>({artifacts:rows})};
   };
   await assert.rejects(deleteExactReleaseArtifacts(input,{...expected,metadata:"pending"},"token",request),/authority/);
@@ -351,4 +353,129 @@ test("exact release cleanup requires frozen IDs and accepted metadata", async()=
   assert.equal(await deleteExactReleaseArtifacts(input,expected,"token",request),4);
   assert.deepEqual(deleted,[101,102,103,104]);
   assert.equal(await deleteExactReleaseArtifacts(input,expected,"token",request),0);
+});
+
+const frozen = () => ({run:51,commit:COMMIT,version:"0.1.0",metadata:"accepted",
+  ids:{"cfvigil-release-linux":101,"cfvigil-release-windows":102,"cfvigil-release-manifest":103,"cfvigil-release-apt":104}});
+const rowsFor = expected => Object.entries(expected.ids).map(([name,id])=>({name,id,workflow_run:{id:51,head_sha:COMMIT}}));
+
+test("confirmed exact 404 permits a stale run listing without repeated DELETE for both cleanup paths", async()=>{
+  for (const exact of [false,true]) {
+    const expected=frozen();
+    const rows=rowsFor(expected);
+    const deleted=[],readbacks=[];
+    let lists=0;
+    const request=async(url,options={})=>{
+      if(url.includes("/actions/runs/")) {
+        lists++;
+        return {status:200,json:async()=>({artifacts:rows})}; // deliberately stale throughout
+      }
+      const id=Number(url.split("/").pop());
+      if(options.method==="DELETE") {
+        assert.ok(!deleted.includes(id),"never repeat an accepted DELETE");
+        deleted.push(id);
+        return {status:204};
+      }
+      assert.equal(options.method,"GET");
+      readbacks.push(id);
+      assert.ok(deleted.includes(id),"direct confirmation follows mutation");
+      return {status:404};
+    };
+    const count=exact
+      ? await deleteExactReleaseArtifacts(receipt(),expected,"token",request)
+      : await deletePublishedArtifacts(receipt(),"token",request);
+    const ids=exact?[101,102,103,104]:[101,102];
+    assert.equal(count,ids.length);
+    assert.deepEqual(deleted,ids);
+    assert.deepEqual(readbacks,ids);
+    assert.equal(lists,ids.length+2,"fresh inventory after each direct confirmation and before completion");
+  }
+});
+
+test("exact readback status other than 404 cannot authorize further cleanup even if listing is empty", async()=>{
+  for(const exact of [false,true])for(const status of [200,401,403,429,500]) {
+    const expected=frozen();
+    let rows=rowsFor(expected),deletes=0,reads=0;
+    const request=async(url,options={})=>{
+      if(url.includes("/actions/runs/"))return {status:200,json:async()=>({artifacts:rows})};
+      if(options.method==="DELETE"){deletes++;rows=[];return {status:204};}
+      assert.equal(options.method,"GET");
+      reads++;
+      return {status};
+    };
+    const operation=exact
+      ? deleteExactReleaseArtifacts(receipt(),expected,"token",request)
+      : deletePublishedArtifacts(receipt(),"token",request);
+    await assert.rejects(operation,status===200?/remains/:/Could not confirm/);
+    assert.deepEqual([deletes,reads],[1,1]);
+  }
+});
+
+test("idempotent DELETE 404 requires exact absence proof and does not count as a deletion",async()=>{
+  for(const exact of [false,true]) {
+    const expected=frozen();
+    const rows=rowsFor(expected);
+    const deletes=[],reads=[];
+    const request=async(url,options={})=>{
+      if(url.includes("/actions/runs/"))return {status:200,json:async()=>({artifacts:rows})};
+      const id=Number(url.split("/").pop());
+      if(options.method==="DELETE") {deletes.push(id);return {status:404};}
+      assert.equal(options.method,"GET");reads.push(id);return {status:404};
+    };
+    const count=exact
+      ? await deleteExactReleaseArtifacts(receipt(),expected,"token",request)
+      : await deletePublishedArtifacts(receipt(),"token",request);
+    assert.equal(count,0);
+    assert.deepEqual(deletes,exact?[101,102,103,104]:[101,102]);
+    assert.deepEqual(reads,deletes);
+  }
+});
+
+test("identity mismatch in a stale inventory after direct 404 blocks remaining DELETEs",async()=>{
+  for(const exact of [false,true])for(const mutate of [
+    rows=>rows[0].workflow_run.head_sha="f".repeat(40),
+    rows=>rows[0].workflow_run.id=52,
+    rows=>rows[0].id=999,
+    rows=>rows[0].name="foreign",
+    rows=>rows.push({...rows[0]}),
+  ]) {
+    const expected=frozen();
+    const rows=rowsFor(expected);
+    const deleted=[];
+    const request=async(url,options={})=>{
+      if(url.includes("/actions/runs/"))return {status:200,json:async()=>({artifacts:rows})};
+      const id=Number(url.split("/").pop());
+      if(options.method==="DELETE"){deleted.push(id);return {status:204};}
+      assert.equal(options.method,"GET");mutate(rows);return {status:404};
+    };
+    const operation=exact
+      ? deleteExactReleaseArtifacts(receipt(),expected,"token",request)
+      : deletePublishedArtifacts(receipt(),"token",request);
+    await assert.rejects(operation,/identity|different build|Ambiguous|Unexpected artifact name|Invalid artifact inventory/);
+    assert.deepEqual(deleted,[101]);
+  }
+});
+
+test("exact IDs omitted from initial inventory must be independently absent before any DELETE",async()=>{
+  for(const status of [200,403,404]){
+    const expected=frozen();
+    let rows=rowsFor(expected).filter(a=>a.id!==104);
+    const deletes=[],reads=[];
+    const request=async(url,options={})=>{
+      if(url.includes("/actions/runs/"))return {status:200,json:async()=>({artifacts:rows})};
+      const id=Number(url.split("/").pop());
+      if(options.method==="DELETE"){deletes.push(id);rows=rows.filter(a=>a.id!==id);return {status:204};}
+      assert.equal(options.method,"GET");reads.push(id);return {status:id===104?status:404};
+    };
+    const operation=deleteExactReleaseArtifacts(receipt(),expected,"token",request);
+    if(status===404) {
+      assert.equal(await operation,3);
+      assert.deepEqual(deletes,[101,102,103]);
+      assert.deepEqual(reads,[104,101,102,103]);
+    } else {
+      await assert.rejects(operation,status===200?/remains/:/Could not confirm/);
+      assert.deepEqual(deletes,[]);
+      assert.deepEqual(reads,[104]);
+    }
+  }
 });
