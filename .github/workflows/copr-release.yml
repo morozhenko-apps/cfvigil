@@ -11,6 +11,26 @@ on:
         required: false
         type: boolean
         default: false
+      verify_build_id:
+        description: Existing succeeded COPR build ID to verify without provider writes
+        required: false
+        type: string
+        default: ''
+      verify_srpm_sha256:
+        description: SHA-256 observed from the exact protected submitted source RPM
+        required: false
+        type: string
+        default: ''
+      verify_rpm_sha256:
+        description: Independently observed SHA-256 of the public COPR binary RPM
+        required: false
+        type: string
+        default: ''
+      verify_key_fingerprint:
+        description: Independently verified COPR public signing key fingerprint
+        required: false
+        type: string
+        default: ''
 permissions:
   contents: read
   actions: read
@@ -19,6 +39,7 @@ concurrency:
   cancel-in-progress: false
 jobs:
   prepare:
+    if: inputs.verify_build_id == ''
     name: Prepare verified source RPM (no provider submission)
     runs-on: ubuntu-24.04
     timeout-minutes: 20
@@ -31,11 +52,14 @@ jobs:
         env:
           SUBMIT_FIRST: ${{ inputs.submit_first }}
           SUBMISSION_ENABLED: ${{ vars.COPR_SUBMISSION_ENABLED }}
+          VERIFY_SRPM_SHA: ${{ inputs.verify_srpm_sha256 }}
+          VERIFY_RPM_SHA: ${{ inputs.verify_rpm_sha256 }}
+          VERIFY_KEY: ${{ inputs.verify_key_fingerprint }}
         run: |
           set -Eeuo pipefail
           [[ "$GITHUB_REF" == refs/heads/main || "$GITHUB_REF" == refs/heads/dev ]]
           if [[ "$SUBMIT_FIRST" == true ]]; then
-            [[ "$GITHUB_REF" == refs/heads/main && "$SUBMISSION_ENABLED" == true ]] || { echo 'COPR first submission is not enabled on this protected ref' >&2; exit 1; }
+            [[ "$GITHUB_REF" == refs/heads/main && "$GITHUB_RUN_ATTEMPT" == 1 && "$SUBMISSION_ENABLED" == true && -z "$VERIFY_SRPM_SHA" && -z "$VERIFY_RPM_SHA" && -z "$VERIFY_KEY" ]] || { echo 'COPR first submission is not enabled on this protected ref' >&2; exit 1; }
           fi
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # actions/checkout@v7.0.1
         with:
@@ -85,7 +109,7 @@ jobs:
   submit-first:
     name: Submit first verified SRPM (not publication)
     needs: prepare
-    if: inputs.submit_first && github.ref == 'refs/heads/main' && vars.COPR_SUBMISSION_ENABLED == 'true'
+    if: inputs.verify_build_id == '' && inputs.submit_first && github.ref == 'refs/heads/main' && github.run_attempt == 1 && vars.COPR_SUBMISSION_ENABLED == 'true'
     environment: copr-release
     runs-on: ubuntu-24.04
     timeout-minutes: 10
@@ -105,6 +129,8 @@ jobs:
           COPR_TOKEN: ${{ secrets.COPR_TOKEN }}
           RELEASE_RUN_ID: ${{ inputs.release_run_id }}
           EXPECTED_SHA: ${{ needs.prepare.outputs.srpm_sha256 }}
+          SUBMIT_FIRST: ${{ inputs.submit_first }}
+          SUBMISSION_ENABLED: ${{ vars.COPR_SUBMISSION_ENABLED }}
         run: |
           set -Eeuo pipefail
           python3 scripts/copr_first_provider.py first-submit --product CFVigil \
@@ -138,3 +164,39 @@ jobs:
           set -Eeuo pipefail
           RESULT=$(python3 scripts/copr_first_provider.py status --product CFVigil --version "$VERSION")
           printf 'COPR provider build state (repository visibility not verified):\n```json\n%s\n```\n' "$RESULT" >> "$GITHUB_STEP_SUMMARY"
+
+  verify-published:
+    name: Verify published COPR source and signed native Fedora transaction
+    if: inputs.verify_build_id != ''
+    runs-on: ubuntu-24.04
+    timeout-minutes: 40
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # actions/checkout@v7.0.1
+        with:
+          persist-credentials: false
+      - name: Verify exact provider build and source package
+        id: verify
+        env:
+          GH_TOKEN: ${{ github.token }}
+          RELEASE_RUN_ID: ${{ inputs.release_run_id }}
+          BUILD_ID: ${{ inputs.verify_build_id }}
+          SRPM_SHA: ${{ inputs.verify_srpm_sha256 }}
+          RPM_SHA: ${{ inputs.verify_rpm_sha256 }}
+          KEY_FINGERPRINT: ${{ inputs.verify_key_fingerprint }}
+          SUBMIT_FIRST: ${{ inputs.submit_first }}
+        run: |
+          set -Eeuo pipefail
+          [[ "$SUBMIT_FIRST" == false && ( "$GITHUB_REF" == refs/heads/main || "$GITHUB_REF" == refs/heads/dev ) ]]
+          [[ "$BUILD_ID" =~ ^[1-9][0-9]{0,15}$ && "$SRPM_SHA" =~ ^[a-f0-9]{64}$ && "$RPM_SHA" =~ ^[a-f0-9]{64}$ && "$KEY_FINGERPRINT" =~ ^[0-9A-F]{40}$ ]]
+          RESULT=$(python3 scripts/copr_first_provider.py verify-source --product CFVigil \
+            --repository "$GITHUB_REPOSITORY" --run-id "$RELEASE_RUN_ID" \
+            --build-id "$BUILD_ID" --expected-sha "$SRPM_SHA")
+          VERSION=$(jq -er '.version' <<< "$RESULT")
+          [[ "$VERSION" =~ ^(0|[1-9][0-9]*)\.(0|[1-9][0-9]*)\.(0|[1-9][0-9]*)$ ]]
+          printf 'version=%s\n' "$VERSION" >> "$GITHUB_OUTPUT"
+      - name: Verify native signed package installation through COPR
+        env:
+          VERSION: ${{ steps.verify.outputs.version }}
+          RPM_SHA: ${{ inputs.verify_rpm_sha256 }}
+          KEY_FINGERPRINT: ${{ inputs.verify_key_fingerprint }}
+        run: bash scripts/copr_native_acceptance.sh "$VERSION" "$RPM_SHA" "$KEY_FINGERPRINT"
