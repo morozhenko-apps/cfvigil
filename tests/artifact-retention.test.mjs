@@ -12,7 +12,11 @@ const filesFor = (name, ext) => {
     "linux/cfvigil_0.1.0_amd64.deb",
     "linux/cfvigil_0.1.0_amd64.deb.sha256",
     "linux/CFVigil-0.1.0-linux-x64.AppImage",
-    "linux/CFVigil-0.1.0-linux-x64.AppImage.sha256"
+    "linux/CFVigil-0.1.0-linux-x64.AppImage.sha256",
+    "linux/CFVigil-0.1.0-linux-x64.tar.gz",
+    "linux/CFVigil-0.1.0-linux-x64.tar.gz.sha256",
+    "linux/cf-vigil-0.1.0-1.x86_64.rpm",
+    "linux/cf-vigil-0.1.0-1.x86_64.rpm.sha256"
   ];
   if (name === "cfvigil-release-windows") return [
     "windows/CFVigil-Setup-0.1.0-win-x64.exe",
@@ -218,6 +222,8 @@ test("Mode B: cleanup with no credentials or missing archived runs must fail clo
 test("Mode B complete platform receipts reject wrong file sets before any GitHub request",async()=>{
   validateR2Receipt(receipt());
   const rejected=[
+    ...receipt().artifacts.flatMap((artifact,index)=>artifact.files.map((file,fileIndex)=>
+      ["missing "+file.url.split("/").pop(),r=>r.artifacts[index].files.splice(fileIndex,1)])),
     ["missing Linux checksum",r=>r.artifacts[0].files.pop()],
     ["missing Windows executable",r=>r.artifacts[1].files.shift()],
     ["duplicated Linux entry",r=>r.artifacts[0].files[3].url=r.artifacts[0].files[0].url],
