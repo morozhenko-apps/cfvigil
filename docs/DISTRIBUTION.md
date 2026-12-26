@@ -129,8 +129,24 @@ Keep this source dormant until the readers have been deployed and the owner
 separately approves the protected Store and R2 writer roles. Before enabling
 Store delivery, a separately authorized edge writer must reconcile the
 provider inventory against the exact admitted release package and reject
-conflicting or ambiguous prior submissions. Edge acceptance must not promote
-stable. The signed-pair R2 writer requires the exact trusted Store revision,
+conflicting or ambiguous prior submissions. The source-only Edge admission
+classifier binds the retained package SHA-256, SHA3-384, size, version,
+strict core24/amd64 identity and authenticated Store revision inventory. Require
+complete bounded revision and latest/edge observations, a stable snapshot
+across readback, and exact matching signed package/assertions before reporting
+Edge pair verification. Same-version conflicting bytes, multiple revisions,
+newer versions, partial inventory, stale pointer or changed observations fail
+closed. A missing matching revision after a possible or unverified submission
+never authorizes another upload. A proven absence and no previous submission
+is only a first-submission candidate for separate owner review. Existing
+matching pending, rejected or not-on-Edge revisions are distinct read-only
+outcomes; none triggers a retry or promotion. This classifier has no credential
+loader, provider client, mutation command or workflow entrypoint. A future
+protected writer must prove completeness and previous-attempt history and
+recheck provider state immediately before its separately approved action.
+An expired frozen release input remains a blocker; reconcile the provider
+instead of regenerating accepted bytes. Edge pair verification alone is not
+a signed native installation result and must not promote stable. The signed-pair R2 writer requires the exact trusted Store revision,
 retained frozen inputs and reader activation; read-only admission is not a
 writer authorization. Version metadata and draft release notes may advance
 without enabling either writer. Do not announce a Snap download or store
