@@ -118,9 +118,16 @@ part of this preparation. No official Snap direct download is advertised.
 Before enabling direct delivery, an independently downloaded Store package and
 assertion set must match the admitted package bytes and trusted signed revision;
 verify installation with normal signature enforcement in an isolated runtime.
-The versioned public pointer and its readers need a coordinated same-version
-pair amendment contract before any R2 activation. Revert the isolated Snap
-release preparation independently of existing native formats.
+The approved schema-2 reader contract admits `snap` and `snap-assert` only as
+an exact coupled CFVigil x64 pair. The assertion companion is not a default
+installer or installation-count event. The separate publisher source verifies
+signed revision, signed installation, all retained immutable file bytes, the
+exact prior native pointer, and both pair files before conditionally appending
+the pair as the final commit point. An already accepted exact pair is
+read-only; partial, stale, conflicting or concurrent pointer changes fail closed.
+Keep this source dormant until the readers have been deployed and the owner
+separately approves the protected Store and R2 writer roles. Revert the isolated
+Snap release preparation independently of existing native formats.
 
 ## Publication boundaries
 
