@@ -413,7 +413,7 @@ def unique_pointer_fields(pairs):
     return result
 
 
-def current_pointer(client, snapshot):
+def pointer_bytes(client, snapshot, limit=65536):
     if snapshot is None:
         return None
     response = client.get_object(Bucket=BUCKET, Key=PREFIX + "latest.json",
@@ -421,8 +421,15 @@ def current_pointer(client, snapshot):
     data = bytearray()
     for part in response["Body"].iter_chunks(chunk_size=8192):
         data.extend(part)
-        if len(data) > 65536:
+        if len(data) > limit:
             raise ValueError("Oversized existing latest pointer")
+    return bytes(data)
+
+
+def current_pointer(client, snapshot):
+    data = pointer_bytes(client, snapshot)
+    if data is None:
+        return None
     row = json.loads(data, object_pairs_hook=unique_pointer_fields)
     if isinstance(row, dict) and row.get("schema") == 2:
         current = parse_public_manifest(bytes(data), "CFVigil")
@@ -478,6 +485,50 @@ def verify_existing(client, key, file, snapshot):
         raise ValueError("Accepted release bytes differ")
 
 
+class NoRedirect(urllib.request.HTTPRedirectHandler):
+    def redirect_request(self, *args, **kwargs):
+        return None
+
+
+def exact_public_stream(url):
+    if not url.startswith(BASE):
+        raise ValueError("Foreign CFVigil public origin")
+    request = urllib.request.Request(url, headers={"User-Agent": PUBLIC_READBACK_USER_AGENT,
+                                                   "Accept-Encoding": "identity"}, method="GET")
+    opener = urllib.request.build_opener(urllib.request.ProxyHandler({}), NoRedirect())
+    reply = opener.open(request, timeout=45)
+    if (reply.status != 200 or reply.geturl() != url or
+            reply.headers.get("Content-Encoding", "identity").lower() != "identity"):
+        reply.close()
+        raise ValueError("Unexpected CFVigil public response")
+    return reply
+
+
+def verify_descriptor(client, item, *, public_stream=None):
+    """Verify already validated immutable manifest descriptors without local copies."""
+    url, size, expected = item["url"], item["size"], item["sha256"]
+    if not url.startswith(BASE) or type(size) is not int or not 0 < size <= 350 * 1024 * 1024:
+        raise ValueError("Invalid retained package descriptor")
+    key = url.removeprefix(BASE)
+    snapshot = object_head(client, key)
+    if snapshot is None:
+        raise ValueError("Accepted immutable descriptor is missing")
+    def check(chunks):
+        check_hash = hashlib.sha256()
+        count = 0
+        for chunk in chunks:
+            count += len(chunk)
+            if count > size:
+                raise ValueError("Accepted immutable descriptor size differs")
+            check_hash.update(chunk)
+        if count != size or check_hash.hexdigest() != expected:
+            raise ValueError("Accepted immutable descriptor bytes differ")
+    response = client.get_object(Bucket=BUCKET, Key=PREFIX + key, IfMatch=object_etag(snapshot))
+    check(response["Body"].iter_chunks(chunk_size=1024 * 1024))
+    with (public_stream or exact_public_stream)(url) as public:
+        check(iter(lambda: public.read(1024 * 1024), b""))
+
+
 def publish(release, apt, version, commit, run_id, output, account, access_key, secret):
     if not re.fullmatch(r"[a-f0-9]{32}", account) or not access_key or not secret:
         raise ValueError("Missing separately scoped CFVigil R2 credentials")
@@ -507,8 +558,15 @@ def publish(release, apt, version, commit, run_id, output, account, access_key, 
         if old_version == new_version:
             if prior.get("schema") != 2:
                 raise ValueError("Refusing to rewrite accepted legacy latest pointer")
-            if prior != manifest:
+            retained_snap = [item for item in prior["files"] if item["format"] in {"snap", "snap-assert"}]
+            prior_native = prior | {"files": [item for item in prior["files"] if item not in retained_snap]}
+            if prior_native != manifest:
                 raise ValueError("Conflicting accepted release identity")
+            # The separately accepted, same-version pair must never be removed
+            # by an idempotent native publication retry.
+            for item in retained_snap:
+                verify_descriptor(client, item)
+            manifest = prior
             accepted = True
     latest_path = output.parent / "cfvigil-latest-publish.json"
     if latest_path.exists():

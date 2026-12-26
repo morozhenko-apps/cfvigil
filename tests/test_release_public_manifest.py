@@ -2,7 +2,7 @@ import json
 import unittest
 from copy import deepcopy
 
-from public_release_manifest import BASE, registry, parse
+from public_release_manifest import BASE, SNAP_PAIR, registry, parse, append_snap_pair
 
 PRODUCTS = ('RepoTicker', 'CFVigil', 'ArcVault', 'Picturix', 'rQuickShare')
 
@@ -30,7 +30,7 @@ class PublicReleaseManifestTests(unittest.TestCase):
     def test_exact_published_paths(self):
         expected = {
             'RepoTicker': {'linux/repoticker_1.2.3_amd64.deb', 'linux/RepoTicker-1.2.3-linux-x64.AppImage', 'windows/RepoTicker-Setup-1.2.3-win-x64.exe', 'linux/RepoTicker-1.2.3-linux-x64.tar.gz', 'linux/repoticker-1.2.3-1.x86_64.rpm'},
-            'CFVigil': {'linux/cfvigil_1.2.3_amd64.deb', 'linux/CFVigil-1.2.3-linux-x64.AppImage', 'windows/CFVigil-Setup-1.2.3-win-x64.exe', 'linux/CFVigil-1.2.3-linux-x64.tar.gz', 'linux/cf-vigil-1.2.3-1.x86_64.rpm'},
+            'CFVigil': {'linux/cfvigil_1.2.3_amd64.deb', 'linux/CFVigil-1.2.3-linux-x64.AppImage', 'windows/CFVigil-Setup-1.2.3-win-x64.exe', 'linux/CFVigil-1.2.3-linux-x64.tar.gz', 'linux/cf-vigil-1.2.3-1.x86_64.rpm', 'linux/cfvigil_1.2.3_amd64.snap', 'linux/cfvigil_1.2.3_amd64.assert'},
             'ArcVault': {'linux/ArcVault-1.2.3-linux-amd64.deb', 'windows/ArcVault-Setup-1.2.3-win-x64.exe'},
             'Picturix': {'linux/Picturix-1.2.3-linux-x64.AppImage', 'linux/Picturix-CLI-1.2.3-linux-x64.tar.gz', 'windows/Picturix-Setup-1.2.3-win-x64.exe', 'macos/Picturix-1.2.3-macos-x64.dmg', 'macos/Picturix-1.2.3-macos-arm64.dmg'},
             'rQuickShare': {'linux/rquickshare-native_1.2.3-2_amd64.deb', 'linux/rquickshare-native_1.2.3-2_arm64.deb'},
@@ -84,9 +84,28 @@ class PublicReleaseManifestTests(unittest.TestCase):
                     parse(raw(value), product)
             if product in ('RepoTicker', 'CFVigil', 'rQuickShare'):
                 for key in optional:
+                    selected = set(SNAP_PAIR) if key in SNAP_PAIR else {key}
                     candidate = fixture(product, True)
-                    candidate['files'] = [f for f in candidate['files'] if tuple(f[k] for k in ('platform', 'arch', 'flavor', 'format')) in required.keys() | {key}]
-                    self.assertEqual(parse(raw(candidate), product, enabled_optional=[key]), candidate)
+                    candidate['files'] = [f for f in candidate['files'] if tuple(f[k] for k in ('platform', 'arch', 'flavor', 'format')) in required.keys() | selected]
+                    self.assertEqual(parse(raw(candidate), product, enabled_optional=selected), candidate)
+
+    def test_snap_pair_is_optional_coupled_bounded_and_only_for_cfvigil(self):
+        value = fixture('CFVigil', True)
+        pair = [item for item in value['files'] if item['format'] in {'snap','snap-assert'}]
+        prior = value | {'files': [item for item in value['files'] if item not in pair]}
+        self.assertEqual(append_snap_pair(raw(prior), pair), value)
+        self.assertEqual(append_snap_pair(raw(value), pair), value)
+        for item in pair:
+            with self.assertRaises(ValueError):
+                parse(raw(prior | {'files': prior['files'] + [item]}), 'CFVigil')
+        for bad in ([pair[0]], pair[::-1], [pair[0],pair[0]],
+                    [pair[0], pair[1] | {'size': 1024**2+1}],
+                    [pair[0] | {'url': pair[0]['url'].replace('1.2.3','1.2.4')}, pair[1]]):
+            with self.subTest(bad=bad), self.assertRaises(ValueError): append_snap_pair(raw(prior), bad)
+        with self.assertRaises(ValueError): append_snap_pair(raw(value), [pair[0] | {'sha256':'c'*64},pair[1]])
+        for product in set(PRODUCTS)-{'CFVigil'}:
+            other=fixture(product)
+            with self.assertRaises(ValueError):parse(raw(other | {'files':other['files']+pair}),product)
 
     def test_invalid_wire_and_metadata(self):
         invalid = [b'', b'\xff', b'{}', b' '*8193, b'{"schema":2,"schema":2}', b'['*2000+b']'*2000]

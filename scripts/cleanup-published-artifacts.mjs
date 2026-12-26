@@ -185,6 +185,14 @@ export async function deleteExactReleaseArtifacts(receipt, expected, token, requ
     throw Error("Missing exact release cleanup authority");
   }
   const names = new Set([...NAMES, "cfvigil-release-manifest", "cfvigil-release-apt"]);
+  const retained = new Set();
+  if (expected.snapSelected === true) {
+    names.add("cfvigil-release-snap");
+    retained.add("cfvigil-release-snap");
+    retained.add("cfvigil-release-manifest");
+  } else if (expected.snapSelected !== undefined && expected.snapSelected !== false) {
+    throw Error("Invalid Snap cleanup selection");
+  }
   const ids = expected.ids;
   if (!ids || Object.keys(ids).length !== names.size ||
       [...names].some(name => !Number.isSafeInteger(ids[name]) || ids[name] < 1) ||
@@ -193,6 +201,7 @@ export async function deleteExactReleaseArtifacts(receipt, expected, token, requ
   }
   function select(rows) {
     const seen = new Set();
+    const seenRetained = new Set();
     const approved = [];
     for (const artifact of rows) {
       if (!Number.isSafeInteger(artifact.id) || artifact.id < 1 || seen.has(artifact.id)) {
@@ -207,7 +216,11 @@ export async function deleteExactReleaseArtifacts(receipt, expected, token, requ
           artifact.workflow_run?.head_sha !== receipt.commit) {
         throw Error("Artifact identity differs from the frozen release");
       }
-      approved.push(artifact.id);
+      if (retained.has(artifact.name)) seenRetained.add(artifact.name);
+      else approved.push(artifact.id);
+    }
+    if ([...retained].some(name => !seenRetained.has(name))) {
+      throw Error("Selected Snap transport is missing; reconcile before delivery");
     }
     return approved;
   }
@@ -216,7 +229,8 @@ export async function deleteExactReleaseArtifacts(receipt, expected, token, requ
   const confirmed = new Set();
   // Frozen IDs not in the initial listing must also be independently absent;
   // a partial inventory may not turn a surviving archive into a success.
-  for (const id of Object.values(ids)) {
+  for (const [name, id] of Object.entries(ids)) {
+    if (retained.has(name)) continue;
     if (!approved.includes(id)) {
       await confirmArtifactAbsent(id, token, request);
       confirmed.add(id);
@@ -238,7 +252,12 @@ async function main() {
     throw Error("Usage: node scripts/cleanup-published-artifacts.mjs --verified-receipt PATH");
   }
   const receipt = JSON.parse(readFileSync(process.argv[3], "utf8"));
+  if (!["true", "false"].includes(process.env.SNAP_ENABLED) ||
+      (process.env.SNAP_ENABLED === "false" && process.env.SNAP_ID)) {
+    throw Error("Invalid explicit Snap release selection");
+  }
   const expected = {
+    snapSelected: process.env.SNAP_ENABLED === "true",
     run: Number(process.env.GITHUB_RUN_ID),
     commit: process.env.GITHUB_SHA,
     version: process.env.VERSION,
@@ -250,6 +269,7 @@ async function main() {
       "cfvigil-release-apt": Number(process.env.APT_ID)
     }
   };
+  if (expected.snapSelected) expected.ids["cfvigil-release-snap"] = Number(process.env.SNAP_ID);
   const removed = await deleteExactReleaseArtifacts(receipt, expected, process.env.GH_TOKEN);
   console.log("CFVigil: removed " + removed + " temporary GitHub archives after R2 readback");
 }

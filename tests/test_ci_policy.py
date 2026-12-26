@@ -208,8 +208,35 @@ class SnapCandidatePolicyTests(unittest.TestCase):
         self.assertEqual(upload['if-no-files-found'], 'error')
         self.assertEqual(len(upload['path'].splitlines()), 2)
 
+    def test_GivenStableSnapSource_WhenParsed_ThenSelectionAndIndependentAdmissionRemainStrict(self):
+        release = workflow('protected-release.yml')
+        job = release['jobs']['snap']
+        self.assertEqual(job['needs'], 'validate')
+        self.assertEqual(job['if'], "needs.validate.outputs.snap_enabled == 'true'")
+        self.assertNotIn('environment', job)
+        commands = '\n'.join(step.get('run','') for step in job['steps'])
+        self.assertIn('cargo build --release --locked -p cfvigil --features snap-portal',commands)
+        self.assertIn('snap_candidate.py stage --grade stable',commands)
+        self.assertIn('snap_release.py seal',commands)
+        self.assertNotIn('${{ secrets.', str(job))
+        gate=release['jobs']['build-gate']
+        self.assertEqual(gate['needs'],['validate','linux','windows','snap'])
+        self.assertIn("needs.snap.result == 'success'",gate['if'])
+        self.assertIn("needs.snap.result == 'skipped'",gate['if'])
+        self.assertEqual(job['steps'][-1]['with']['retention-days'],'1')
+        admission=workflow('snap-release.yml')
+        self.assertEqual(set(admission['on']),{'workflow_dispatch'})
+        self.assertEqual(admission['permissions'],{'contents':'read','actions':'read'})
+        self.assertNotIn('${{ secrets.',str(admission))
+        self.assertNotIn('snapcraft upload',str(admission))
+        self.assertNotIn('snapcraft release',str(admission))
+        self.assertNotIn('--dangerous',str(admission))
+
     def test_GivenSnapMetadata_WhenValidated_ThenOnlyExpectedIdentityAndPermissionsPass(self):
         snap_candidate.validate_metadata(self.meta, self.version)
+        snap_candidate.validate_metadata({**self.meta, 'grade': 'stable'}, self.version, 'stable')
+        with self.assertRaises(ValueError):
+            snap_candidate.validate_metadata(self.meta, self.version, 'stable')
         without_grade = dict(self.meta)
         del without_grade['grade']
         snap_candidate.validate_metadata(without_grade, self.version)
@@ -319,6 +346,16 @@ class SnapCandidatePolicyTests(unittest.TestCase):
             pack()
             with self.assertRaises(ValueError):
                 snap_candidate.verify(snap, project)
+
+            stable_project = root / 'stable-project'
+            self.assertEqual(snap_candidate.stage(binary, stable_project, 'stable'), self.version)
+            self.assertIn('grade: stable\n', (stable_project / 'snap/snapcraft.yaml').read_text())
+            (payload / 'meta/gui/cfvigil.desktop').write_bytes((payload / 'usr/share/applications/cfvigil.desktop').read_bytes())
+            (payload / 'meta/snap.yaml').write_text(yaml.safe_dump({**self.meta, 'grade': 'stable'}))
+            pack()
+            self.assertEqual(snap_candidate.verify(snap, stable_project, 'stable'), self.version)
+            with self.assertRaises(ValueError):
+                snap_candidate.verify(snap, stable_project)
 
 
 if __name__=='__main__': unittest.main()

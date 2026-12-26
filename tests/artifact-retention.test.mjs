@@ -479,3 +479,23 @@ test("exact IDs omitted from initial inventory must be independently absent befo
     }
   }
 });
+
+test("native cleanup retains only the selected Snap and exact gate manifest", async()=>{
+  const expected={...frozen(),snapSelected:true,ids:{...frozen().ids,"cfvigil-release-snap":105}};
+  let rows=rowsFor(expected), deleted=[];
+  const request=async(url,options={})=>{
+    const id=Number(url.split("/").pop());
+    if(options.method==="DELETE") {deleted.push(id); rows=rows.filter(a=>a.id!==id);return {status:204};}
+    if(options.method==="GET") return {status:rows.some(a=>a.id===id)?200:404};
+    return {status:200,json:async()=>({artifacts:rows})};
+  };
+  const complete=rows;
+  rows=rows.filter(a=>a.id!==105);
+  await assert.rejects(deleteExactReleaseArtifacts(receipt(),expected,"token",request),/Snap transport/);
+  assert.deepEqual(deleted,[]);
+  rows=complete;
+  assert.equal(await deleteExactReleaseArtifacts(receipt(),expected,"token",request),3);
+  assert.deepEqual(deleted,[101,102,104]);
+  assert.deepEqual(rows.map(a=>a.id),[103,105]);
+  assert.equal(await deleteExactReleaseArtifacts(receipt(),expected,"token",request),0);
+});

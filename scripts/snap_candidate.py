@@ -58,12 +58,15 @@ def verify_binary(binary):
             'Candidate does not link the required Secret portal library')
 
 
-def stage(binary, project):
+def stage(binary, project, grade="devel"):
+    require(grade in {"devel", "stable"}, "Invalid requested Snap grade")
     version = source_version()
     verify_binary(binary)
     require(not project.exists() and not project.is_symlink(), 'Candidate project must be new')
     template = (PACKAGING / 'snapcraft.yaml.in').read_text()
-    require(template.count('@VERSION@') == 1, 'Invalid candidate version placeholder')
+    require(template.count('@VERSION@') == 1 and template.count('grade: devel\n') == 1,
+            'Invalid staged Snap template')
+    template = template.replace('grade: devel\n', f'grade: {grade}\n')
     (project / 'snap').mkdir(parents=True, mode=0o700)
     (project / 'snap/snapcraft.yaml').write_text(template.replace('@VERSION@', version))
     for relative, source in ({BINARY: binary} | ASSETS).items():
@@ -76,13 +79,14 @@ def stage(binary, project):
     return version
 
 
-def validate_metadata(meta, version):
+def validate_metadata(meta, version, grade="devel"):
+    require(grade in {"devel", "stable"}, "Invalid requested Snap grade")
     require(isinstance(meta, dict), 'Invalid Snap metadata')
     for key, value in {'name': 'cfvigil', 'version': version, 'base': 'core24',
                        'confinement': 'strict', 'architectures': ['amd64']}.items():
         require(meta.get(key) == value, 'Invalid Snap ' + key)
     # Grade is a build-time Snapcraft attribute and may be absent from snap.yaml.
-    require(meta.get('grade', 'devel') == 'devel', 'Invalid candidate grade')
+    require(meta.get('grade', grade) == grade, 'Invalid Snap grade')
     require(not meta.get('slots'), 'Unexpected Snap slots')
     # The core24 GNOME extension declares this configure hook for font setup.
     # No extra hook, slot, interface or command-chain entry is admitted.
@@ -110,7 +114,8 @@ def validate_metadata(meta, version):
         require(interface == ALLOWED_PLUGS[name], 'Unexpected interface mapping')
 
 
-def verify(snap, project):
+def verify(snap, project, grade="devel"):
+    require(grade in {"devel", "stable"}, "Invalid requested Snap grade")
     import yaml  # CI-only, pinned by requirements-ci.txt.
     version = source_version()
     require(snap.is_file() and not snap.is_symlink() and snap.stat().st_size > 0,
@@ -118,10 +123,10 @@ def verify(snap, project):
     def extract(path):
         return subprocess.check_output(['unsquashfs', '-cat', str(snap), path])
     recipe = yaml.safe_load((project / 'snap/snapcraft.yaml').read_text())
-    require(isinstance(recipe, dict) and recipe.get('grade') == 'devel' and
+    require(isinstance(recipe, dict) and recipe.get('grade') == grade and
             recipe.get('version') == version and recipe.get('confinement') == 'strict',
             'Invalid staged candidate recipe')
-    validate_metadata(yaml.safe_load(extract('meta/snap.yaml')), version)
+    validate_metadata(yaml.safe_load(extract('meta/snap.yaml')), version, grade)
     for relative in (BINARY, *ASSETS):
         require(extract(relative) == (project / 'payload' / relative).read_bytes(),
                 'Candidate payload differs: ' + relative)
@@ -137,11 +142,13 @@ def main():
     staging = sub.add_parser('stage')
     staging.add_argument('--binary', type=Path, required=True)
     staging.add_argument('--project', type=Path, required=True)
+    staging.add_argument('--grade', choices=('devel', 'stable'), default='devel')
     checking = sub.add_parser('verify')
     checking.add_argument('--snap', type=Path, required=True)
     checking.add_argument('--project', type=Path, required=True)
+    checking.add_argument('--grade', choices=('devel', 'stable'), default='devel')
     args = parser.parse_args()
-    result = stage(args.binary, args.project) if args.operation == 'stage' else verify(args.snap, args.project)
+    result = stage(args.binary, args.project, args.grade) if args.operation == 'stage' else verify(args.snap, args.project, args.grade)
     print(result)
 
 

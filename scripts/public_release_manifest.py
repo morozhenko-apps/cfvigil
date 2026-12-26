@@ -10,6 +10,8 @@ BASE = 'https://download.morozhenko.com/dist/'
 ROOT_FIELDS = {'schema', 'product', 'version', 'tag', 'commit', 'revision',
                'published_at', 'release_notes', 'files'}
 FILE_FIELDS = {'platform', 'arch', 'flavor', 'format', 'url', 'sha256', 'size'}
+SNAP_PAIR = (('linux', 'x64', 'desktop', 'snap'), ('linux', 'x64', 'desktop', 'snap-assert'))
+MAX_SNAP_ASSERT_BYTES = 1024**2
 
 
 def require(condition):
@@ -50,8 +52,12 @@ def registry(product, version, revision):
     required[(*linux, 'deb')] = f'linux/{slug}_{version}_amd64.deb'
     required[(*linux, 'appimage')] = f'linux/{product}-{version}-linux-x64.AppImage'
     rpm = 'cf-vigil' if product == 'CFVigil' else slug
-    return required, {(*linux, 'tar.gz'): f'linux/{product}-{version}-linux-x64.tar.gz',
-                      (*linux, 'rpm'): f'linux/{rpm}-{version}-1.x86_64.rpm'}, 350 * 1024**2
+    optional = {(*linux, 'tar.gz'): f'linux/{product}-{version}-linux-x64.tar.gz',
+                (*linux, 'rpm'): f'linux/{rpm}-{version}-1.x86_64.rpm'}
+    if product == 'CFVigil':
+        optional.update({SNAP_PAIR[0]: f'linux/cfvigil_{version}_amd64.snap',
+                         SNAP_PAIR[1]: f'linux/cfvigil_{version}_amd64.assert'})
+    return required, optional, 350 * 1024**2
 
 
 def unique_pairs(pairs):
@@ -96,12 +102,30 @@ def parse(raw, product, *, enabled_optional=None):
         require(all(type(part) is str for part in key) and key in paths and key not in seen)
         require(item['url'] == BASE + product + '/' + paths[key])
         require(isinstance(item['sha256'], str) and re.fullmatch(r'[a-f0-9]{64}', item['sha256']))
-        require(type(item['size']) is int and 0 < item['size'] <= limit)
+        require(type(item['size']) is int and 0 < item['size'] <=
+                (MAX_SNAP_ASSERT_BYTES if key == SNAP_PAIR[1] else limit))
         seen.add(key)
     require(set(required) <= seen)
     if product == 'Picturix':
         require(not seen.intersection(optional) or set(optional) <= seen)
+    if product == 'CFVigil':
+        require(not seen.intersection(SNAP_PAIR) or set(SNAP_PAIR) <= seen)
     if enabled_optional is not None:
         enabled = set(enabled_optional)
         require(enabled <= optional.keys() and seen == required.keys() | enabled)
     return value
+
+
+def append_snap_pair(prior_raw, pair):
+    """Offline exact monotonic amendment; publisher owns trust and CAS checks."""
+    prior = parse(prior_raw, 'CFVigil')
+    require(type(pair) is list and len(pair) == 2)
+    keys = ('platform', 'arch', 'flavor', 'format')
+    require(all(type(item) is dict and set(item) == FILE_FIELDS for item in pair))
+    require(tuple(tuple(item[field] for field in keys) for item in pair) == SNAP_PAIR)
+    existing = [item for item in prior['files'] if tuple(item[field] for field in keys) in SNAP_PAIR]
+    if existing:
+        require(existing == pair)
+        return prior
+    amended = prior | {'files': prior['files'] + pair}
+    return parse(json.dumps(amended, separators=(',', ':')).encode(), 'CFVigil')
