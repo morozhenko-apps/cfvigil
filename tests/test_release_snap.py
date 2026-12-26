@@ -11,6 +11,7 @@ import unittest
 sys.path.insert(0, str(Path(__file__).resolve().parents[1] / "scripts"))
 import snap_release as release
 from snap_release_admission import select, verify_inputs, verify_pair
+from snap_edge_admission import reconcile_edge, normalize_inventory, classify, candidate_sha3
 from public_release_manifest import BASE, registry, SNAP_PAIR
 from io import BytesIO
 import test_release_r2 as r2_fixtures
@@ -185,6 +186,169 @@ class ProtectedSnapTransport(unittest.TestCase):
                     return run(args)
                 with self.assertRaises(ValueError): verify_pair(folder,frozen,"12",run=bad_runner)
                 if label in ("different-package","missing-assertion"): self.assertEqual(calls,[])
+
+    def edge_inventory(self, *, status=None, edge=None, **changes):
+        rows = []
+        if status is not None:
+            rows.append({"revision": 12, "version": VERSION,
+                         "sha3-384": hashlib.sha3_384(self.package.read_bytes()).hexdigest(),
+                         "size": self.item["size"], "grade": "stable", "confinement": "strict",
+                         "base": "core24", "architectures": ["amd64"], "status": status} | changes)
+        return {"snap_name": "cfvigil", "snap_id": "A"*32, "complete": True,
+                "revisions": rows, "edge_revision": edge}
+
+    def edge_gate(self, inventory, *, prior="unknown", signed_folder=None, run=None,
+                  read_inventory=None, pointer=None, fixture=None):
+        api, _, public, manifest, _ = fixture or self.admission_fixture()
+        return reconcile_edge(RUN, self.folder, manifest, api=api.__getitem__,
+                              pointer=pointer or (lambda _:json.dumps(public).encode()),
+                              read_inventory=read_inventory or (lambda:inventory), prior_attempt=prior,
+                              signed_folder=signed_folder, run=run)
+
+    def test_given_complete_absence_when_first_attempt_proven_then_advisory_only(self):
+        inventory = self.edge_inventory()
+        for prior, expected in (("never-attempted", "first-submission-candidate"),
+                                ("possible-attempt", "submission-uncertain"),
+                                ("unknown", "submission-uncertain")):
+            with self.subTest(prior=prior):
+                calls=[]
+                result = self.edge_gate(inventory, prior=prior, read_inventory=lambda:(calls.append(1) or inventory))
+                self.assertEqual(result, {"version":VERSION,
+                    "package":{"size":self.item["size"],"sha256":self.item["sha256"]},
+                    "snap_sha3_384":hashlib.sha3_384(self.package.read_bytes()).hexdigest(),
+                    "status":expected,"revision":None,"signed_install_verified":False})
+                self.assertEqual(calls,[1,1])
+        previous=self.edge_inventory(status="Published",edge=12,version="1.2.2",**{"sha3-384":"1"*96})
+        self.assertEqual(self.edge_gate(previous,prior="possible-attempt")["status"],"submission-uncertain")
+        self.assertEqual(self.edge_gate(previous,prior="never-attempted")["status"],"first-submission-candidate")
+        for invalid in (None,True,"", "retry"):
+            with self.subTest(prior=invalid),self.assertRaises(ValueError):
+                self.edge_gate(inventory,prior=invalid)
+
+    def test_given_matching_store_revision_when_seen_then_read_only_disposition(self):
+        for observed, edge, expected in (("ManualReviewPending",None,"review-pending"),
+                                         ("NeedsInformation",None,"review-pending"),
+                                         ("AutomaticallyRejected",None,"revision-rejected"),
+                                         ("Rejected",None,"revision-rejected"),
+                                         ("Unpublished",None,"revision-not-edge"),
+                                         ("Published",None,"revision-not-edge"),
+                                         ("Published",12,"edge-pair-required")):
+            for prior in ("never-attempted","possible-attempt","unknown"):
+                with self.subTest(observed=observed,prior=prior):
+                    result=self.edge_gate(self.edge_inventory(status=observed,edge=edge),prior=prior)
+                    self.assertEqual((result["status"],result["revision"]),(expected,"12"))
+                    self.assertFalse(result["signed_install_verified"])
+                    self.assertNotIn("pair",result)
+
+    def test_given_matching_edge_pair_when_checked_then_exact_signed_pair_not_install_claim(self):
+        folder, _, assertion, _, _, calls, run = self.pair_fixture()
+        result=self.edge_gate(self.edge_inventory(status="Published",edge=12),signed_folder=folder,run=run)
+        self.assertEqual(result["status"],"edge-pair-verified")
+        self.assertEqual(result["revision"],"12")
+        self.assertEqual(result["pair"],{"revision":"12",
+            "snap":{"size":self.item["size"],"sha256":self.item["sha256"]},
+            "assertion":{"size":assertion.stat().st_size,"sha256":hashlib.sha256(assertion.read_bytes()).hexdigest()}})
+        self.assertFalse(result["signed_install_verified"])
+        self.assertEqual([x[:3] for x in calls],[["sudo","snap","ack"],["snap","known","snap-revision"],["snap","known","snap-declaration"]])
+        wrong=self.edge_inventory(status="Published",edge=12);wrong["snap_id"]="B"*32
+        with self.assertRaisesRegex(ValueError,"signed-revision-identity"):
+            self.edge_gate(wrong,signed_folder=folder,run=run)
+        calls.clear()
+        for inventory in (self.edge_inventory(),self.edge_inventory(status="Unpublished"),
+                          self.edge_inventory(status="ManualReviewPending"),self.edge_inventory(status="Published")):
+            with self.assertRaisesRegex(ValueError,"edge-pair-not-admitted"):
+                self.edge_gate(inventory,signed_folder=folder,run=run)
+        self.assertEqual(calls,[])
+        with self.assertRaisesRegex(ValueError,"edge-pair-not-admitted"):
+            self.edge_gate(self.edge_inventory(status="Published",edge=12),signed_folder=folder)
+
+    def test_given_conflicting_or_newer_revisions_when_reconciled_then_refuse(self):
+        for field,value in (("sha3-384","b"*96),("size",self.item["size"]+1),
+                            ("grade","devel"),("confinement","classic"),("base","core22"),
+                            ("version","1.2.4"),("version","1.2.2")):
+            with self.subTest(field=field,value=value),self.assertRaises(ValueError):
+                self.edge_gate(self.edge_inventory(status="Published",edge=12,**{field:value}))
+        duplicate=self.edge_inventory(status="Published",edge=12)
+        duplicate["revisions"].append(duplicate["revisions"][0]|{"revision":13})
+        with self.assertRaisesRegex(ValueError,"store-ambiguous-version"):
+            self.edge_gate(duplicate)
+        newer=self.edge_inventory(status="Published",edge=12)
+        newer["revisions"].append(newer["revisions"][0]|{"revision":13,"version":"2.0.0","sha3-384":"a"*96})
+        with self.assertRaisesRegex(ValueError,"store-newer-version"):
+            self.edge_gate(newer)
+
+    def test_given_partial_malformed_or_wrong_store_inventory_when_read_then_refuse(self):
+        base=self.edge_inventory(status="Published",edge=12)
+        for field,value in (("complete",False),("complete",1),("snap_name","another"),
+                            ("snap_id","invalid"),("revisions",None),("revisions",[{}]),
+                            ("revisions",[base["revisions"][0]]*501),("edge_revision",True),
+                            ("edge_revision",13),("edge_revision","12")):
+            with self.subTest(field=field,value=str(value)[:30]),self.assertRaises(ValueError):
+                normalize_inventory(base|{field:value})
+        for field in base:
+            with self.subTest(missing=field),self.assertRaises(ValueError):
+                normalize_inventory({k:v for k,v in base.items() if k!=field})
+        with self.assertRaises(ValueError):normalize_inventory(base|{"extra":1})
+        for field,value in (("revision",True),("revision",0),("revision",-1),("revision",10**16),
+                            ("version","1.2"),("version","1.02.3"),("version","1.2.3-beta"),
+                            ("sha3-384","z"*96),("sha3-384","a"*95),("size",True),("size",0),
+                            ("size",350*1024*1024+1),("grade",None),("confinement",[]),
+                            ("base","other"),("architectures",["arm64"]),("architectures",["amd64","arm64"]),
+                            ("status","Unknown"),("status","Unpublished")):
+            with self.subTest(field=field,value=value),self.assertRaises(ValueError):
+                normalize_inventory(base|{"revisions":[base["revisions"][0]|{field:value}]})
+        for field in base["revisions"][0]:
+            item={k:v for k,v in base["revisions"][0].items() if k!=field}
+            with self.subTest(missing=field),self.assertRaises(ValueError):
+                normalize_inventory(base|{"revisions":[item]})
+        with self.assertRaises(ValueError):normalize_inventory(base|{"revisions":base["revisions"]*2})
+
+    def test_given_readback_race_when_reconciled_then_refuse_but_order_is_not_identity(self):
+        baseline=self.edge_inventory(status="Published",edge=12)
+        second=deepcopy(baseline);second["edge_revision"]=None
+        values=iter((baseline,second))
+        with self.assertRaisesRegex(ValueError,"edge-inventory-changed"):
+            self.edge_gate(baseline,read_inventory=lambda:next(values))
+        baseline["revisions"].append(baseline["revisions"][0]|{"revision":11,"version":"1.0.0","sha3-384":"b"*96})
+        second=deepcopy(baseline);second["revisions"].reverse()
+        values=iter((baseline,second))
+        self.assertEqual(self.edge_gate(baseline,read_inventory=lambda:next(values))["status"],"edge-pair-required")
+        # Mutation of a caller-owned dict cannot mutate an admitted observation.
+        observed=normalize_inventory(baseline);baseline["revisions"][0]["status"]="Rejected"
+        self.assertEqual(observed.revisions[-1].status,"Published")
+
+    def test_given_frozen_input_or_pointer_changes_when_reconciled_then_refuse(self):
+        inventory=self.edge_inventory()
+        fixture=self.admission_fixture();api,endpoint,public,manifest,_=fixture
+        api[endpoint]["artifacts"][0]["expired"]=True
+        calls=[]
+        with self.assertRaises(ValueError):self.edge_gate(inventory,fixture=fixture,read_inventory=lambda:(calls.append(1) or inventory))
+        self.assertEqual(calls,[])
+        fixture=self.admission_fixture();raw=json.dumps(fixture[2]).encode();values=iter((raw,raw,b"changed"))
+        with self.assertRaisesRegex(ValueError,"edge-pointer-changed"):
+            self.edge_gate(inventory,fixture=fixture,pointer=lambda _:next(values))
+        original=self.package.read_bytes();calls=[]
+        def changed_inventory():
+            calls.append(1)
+            if len(calls)==2:self.package.write_bytes(b"x"*len(original))
+            return inventory
+        with self.assertRaisesRegex(ValueError,"edge-frozen-package-bytes"):
+            self.edge_gate(inventory,read_inventory=changed_inventory)
+        self.package.write_bytes(original)
+        for frozen in ({"size":True,"sha256":self.item["sha256"]},{"size":len(original),"sha256":"a"*64}):
+            with self.assertRaises(ValueError):candidate_sha3(self.package,frozen)
+        link=self.root/"candidate-link.snap";link.symlink_to(self.package)
+        with self.assertRaises(ValueError):candidate_sha3(link,self.item)
+
+    def test_given_signed_pair_changes_after_verified_when_reconciled_then_refuse(self):
+        folder, _, assertion, _, _, calls, run=self.pair_fixture()
+        inventory=self.edge_inventory(status="Published",edge=12);reads=[]
+        def changed_pair():
+            reads.append(1)
+            if len(reads)==2:assertion.write_text("changed after verification")
+            return inventory
+        with self.assertRaisesRegex(ValueError,"edge-pair-changed"):
+            self.edge_gate(inventory,read_inventory=changed_pair,signed_folder=folder,run=run)
 
     def writer_fixture(self, client=None):
         api, _, public, manifest, frozen = self.admission_fixture()

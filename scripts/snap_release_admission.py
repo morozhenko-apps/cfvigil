@@ -106,13 +106,15 @@ def run_command(args):
     return result.stdout.decode("utf-8")
 
 
-def verify_pair(folder, frozen_package, revision, *, run=run_command):
+def verify_pair(folder, frozen_package, revision, *, run=run_command, expected_snap_id=None):
     """Match immutable bytes and authenticated revision, using snapd's trust store.
 
     This is not a native signed-install result or authority to write R2.
     Caller must use an isolated runner; snap ack changes only its local trust DB.
     """
     require(isinstance(revision, str) and REVISION.fullmatch(revision), "store-revision")
+    require(expected_snap_id is None or
+            (isinstance(expected_snap_id, str) and SNAP_ID.fullmatch(expected_snap_id)), "store-snap-identity")
     package = folder / f"cfvigil_{revision}.snap"
     assertion = folder / f"cfvigil_{revision}.assert"
     require(folder.is_dir() and not folder.is_symlink() and
@@ -127,7 +129,8 @@ def verify_pair(folder, frozen_package, revision, *, run=run_command):
     record = assertion_headers(trusted_revision, "snap-revision")
     snap_id = record.get("snap-id", "")
     require(record.get("snap-sha3-384") == sha3 and record.get("snap-size") == str(frozen_package["size"])
-            and record.get("snap-revision") == revision and SNAP_ID.fullmatch(snap_id), "signed-revision-identity")
+            and record.get("snap-revision") == revision and SNAP_ID.fullmatch(snap_id)
+            and (expected_snap_id is None or snap_id == expected_snap_id), "signed-revision-identity")
     trusted_declaration = run(["snap", "known", "snap-declaration", "series=16", f"snap-id={snap_id}"])
     declaration = assertion_headers(trusted_declaration, "snap-declaration")
     require(declaration.get("snap-id") == snap_id and declaration.get("snap-name") == "cfvigil"
