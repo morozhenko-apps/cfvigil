@@ -126,8 +126,18 @@ exact prior native pointer, and both pair files before conditionally appending
 the pair as the final commit point. An already accepted exact pair is
 read-only; partial, stale, conflicting or concurrent pointer changes fail closed.
 Keep this source dormant until the readers have been deployed and the owner
-separately approves the protected Store and R2 writer roles. Revert the isolated
-Snap release preparation independently of existing native formats.
+separately approves the protected Store and R2 writer roles. Before enabling
+Store delivery, a separately authorized edge writer must reconcile the
+provider inventory against the exact admitted release package and reject
+conflicting or ambiguous prior submissions. Edge acceptance must not promote
+stable. The signed-pair R2 writer requires the exact trusted Store revision,
+retained frozen inputs and reader activation; read-only admission is not a
+writer authorization. Version metadata and draft release notes may advance
+without enabling either writer. Do not announce a Snap download or store
+availability in native maintenance release notes until those independent
+acceptance gates pass. Review the current AppStream release date and
+version-bound notes before actual release authorization. Revert isolated Snap
+release preparation independently of existing native formats.
 
 ## Publication boundaries
 
