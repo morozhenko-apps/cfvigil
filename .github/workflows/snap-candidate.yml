@@ -6,6 +6,7 @@ on:
     branches: [dev]
     paths:
       - ci/run-snap-candidate.txt
+  workflow_dispatch:
 
 permissions:
   contents: read
@@ -16,6 +17,7 @@ concurrency:
 
 jobs:
   snap-candidate:
+    if: github.ref == 'refs/heads/dev'
     runs-on: ubuntu-24.04
     timeout-minutes: 60
     steps:

@@ -80,7 +80,11 @@ verified x86_64 executable and approved app assets, and packs a strictly
 confined core24 development Snap. The candidate version comes from the same
 checked Cargo/Tauri metadata. The packer verifies the final metadata,
 permitted interfaces and exact staged bytes before producing a one-day
-unsigned package/checksum artifact. The GNOME extension creates one configure
+unsigned package/checksum artifact. The workflow accepts only deliberate
+updates to `ci/run-snap-candidate.txt` on `dev` or manual dispatch for `dev`
+when the dispatch trigger is available. The job rejects every other ref;
+choose one trigger per candidate instead of starting duplicate builds. The
+GNOME extension creates one configure
 hook for desktop font integration; accept only its desktop plug and specific
 font command chain, and reject other hooks and all slots. No store credentials, upload or release
 manifest are involved. The launcher scopes HOME and XDG configuration to

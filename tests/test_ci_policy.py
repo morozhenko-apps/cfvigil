@@ -68,11 +68,14 @@ class CIPolicyTests(unittest.TestCase):
             if any('cargo ' + verb in line for verb in ('test ', 'check ', 'clippy ')):
                 self.assertIn('--locked', line)
 
-    def test_GivenDevelopmentCandidates_WhenParsed_ThenOnlyTheirOwnMarkerCanBuildPrivatePackages(self):
+    def test_GivenDevelopmentCandidates_WhenParsed_ThenOnlyTheirDeliberateTriggersCanBuildPrivatePackages(self):
         for name,marker in (('package-candidate.yml','ci/run-package-candidate.txt'),('windows-candidate.yml','ci/run-windows-candidate.txt'),('snap-candidate.yml','ci/run-snap-candidate.txt')):
             with self.subTest(workflow=name):
                 doc=workflow(name)
-                self.assertEqual(doc['on'],{'push':{'branches':['dev'],'paths':[marker]}})
+                expected = {'push': {'branches': ['dev'], 'paths': [marker]}}
+                if name == 'snap-candidate.yml':
+                    expected['workflow_dispatch'] = ''
+                self.assertEqual(doc['on'], expected)
                 self.assertEqual(doc['permissions'],{'contents':'read'})
                 for job in doc['jobs'].values():self.assertNotIn('environment',job)
                 self.assertNotIn('CFVIGIL_R2_',str(doc))
@@ -160,6 +163,19 @@ class SnapCandidatePolicyTests(unittest.TestCase):
             'plugs': {'gtk-3-themes': {'interface': 'content'}, 'gnome-46-2404': {'interface': 'content'},
                       'desktop': {'interface': 'desktop', 'mount-host-font-cache': False}},
         }
+
+    def test_GivenCandidateWorkflow_WhenParsed_ThenOnlyDeliberateDevBuildsAreAdmitted(self):
+        doc = workflow('snap-candidate.yml')
+        self.assertEqual(doc['on'], {'push': {'branches': ['dev'],
+                         'paths': ['ci/run-snap-candidate.txt']}, 'workflow_dispatch': ''})
+        self.assertEqual(doc['permissions'], {'contents': 'read'})
+        self.assertEqual(doc['concurrency'], {'group': 'cfvigil-snap-candidate-${{ github.ref }}',
+                                              'cancel-in-progress': 'true'})
+        self.assertEqual(set(doc['jobs']), {'snap-candidate'})
+        job = doc['jobs']['snap-candidate']
+        self.assertEqual(job['if'], "github.ref == 'refs/heads/dev'")
+        self.assertNotIn('environment', job)
+        self.assertEqual(job['steps'][0]['with']['persist-credentials'], 'false')
 
     def test_GivenCandidateRecipe_WhenParsed_ThenOnlyConfinedDevelopmentBuildIsConfigured(self):
         recipe = yaml.safe_load((ROOT / 'packaging/snap/snapcraft.yaml.in').read_text().replace('@VERSION@', self.version))
