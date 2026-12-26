@@ -19,9 +19,15 @@ test("Snap credential adapter is opt-in and checked separately from native deliv
   assert.match(main, /#\[cfg\(not\(feature = "snap-portal"\)\)\]\s*fn token_entry/);
   assert.match(main, /#\[cfg\(all\(feature = "snap-portal", target_os = "linux"\)\)\]\s*mod snap_portal/);
   assert.match(checks, /cargo test --locked -p cfvigil --features snap-portal snap_portal::tests/);
-  for (const path of [".github/workflows/protected-release.yml", ".github/workflows/package-candidate.yml", ".github/workflows/windows-candidate.yml"]) {
+  for (const path of [".github/workflows/package-candidate.yml", ".github/workflows/windows-candidate.yml"]) {
     assert.doesNotMatch(read(path), /snap-portal/);
   }
+  const release = read(".github/workflows/protected-release.yml");
+  const snapStart = release.indexOf("\n  snap:\n");
+  const gateStart = release.indexOf("\n  build-gate:\n", snapStart);
+  assert.ok(snapStart > 0 && gateStart > snapStart);
+  assert.doesNotMatch(release.slice(0, snapStart) + release.slice(gateStart), /snap-portal/);
+  assert.match(release.slice(snapStart, gateStart), /cargo build --release --locked -p cfvigil --features snap-portal/);
 });
 
 test("Snap launcher isolates credentials and preserves explicit arguments", { skip: process.platform === "win32" }, () => {

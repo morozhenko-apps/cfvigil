@@ -91,10 +91,43 @@ manifest are involved. The launcher scopes HOME and XDG configuration to
 the revision user directory so the existing opt-in login registration creates
 the `CFVigil.desktop` file consumed by snapd; snapd starts the confined
 command wrapper, never the unconfined binary. Credential data stays in the
-revision-independent private directory. Verify login registration, tray,
-portal isolation and installed lifecycle on a disposable desktop before
-enabling delivery. Revert the candidate recipe, workflow and launcher changes
-independently of existing native formats.
+revision-independent private directory. The disposable Ubuntu 24.04 GNOME
+Wayland pilot verified strict AppArmor confinement, native-home isolation,
+installed launcher, tray card and settings, protected credential store and
+readback after sign-in, actual confined autostart, same-version local revision
+replacement, explicit disconnect and purge. A desktop without an available
+login keyring failed closed. A different-version update, signed store delivery
+and live provider monitoring remain unverified.
+
+## Protected Snap release preparation
+
+Keep the Snap build selection disabled in the reviewed `release/snap.json`
+until the owner separately approves activation. When selected, the tag-only
+protected release builds a distinct locked `snap-portal` variant with stable
+grade and strict confinement, using the same staged assets and metadata
+checks as the development pilot. The aggregate gate must verify the exact
+package, checksum, release source and immutable artifact identity; an enabled
+Snap build failure blocks the aggregate gate. Native R2 delivery remains
+independent of store acceptance and never uploads the unsigned Snap. The
+separate read-only store admission lane binds the temporary stable-grade
+package and frozen manifest to the completed successful protected tag release,
+exact public native pointer and immutable source. Native cleanup retains only
+those exact Snap inputs when selected, for one-day expiry or separately
+verified store acceptance. No store credential, submission or promotion is
+part of this preparation. No official Snap direct download is advertised.
+Before enabling direct delivery, an independently downloaded Store package and
+assertion set must match the admitted package bytes and trusted signed revision;
+verify installation with normal signature enforcement in an isolated runtime.
+The approved schema-2 reader contract admits `snap` and `snap-assert` only as
+an exact coupled CFVigil x64 pair. The assertion companion is not a default
+installer or installation-count event. The separate publisher source verifies
+signed revision, signed installation, all retained immutable file bytes, the
+exact prior native pointer, and both pair files before conditionally appending
+the pair as the final commit point. An already accepted exact pair is
+read-only; partial, stale, conflicting or concurrent pointer changes fail closed.
+Keep this source dormant until the readers have been deployed and the owner
+separately approves the protected Store and R2 writer roles. Revert the isolated
+Snap release preparation independently of existing native formats.
 
 ## Publication boundaries
 

@@ -64,6 +64,27 @@ class ReleaseTransportTests(unittest.TestCase):
         with self.assertRaises(FileExistsError):
             write_manifest(self.manifest, state)
 
+    def test_snap_selection_is_explicit_and_exact(self):
+        import snap_release
+        self.assertEqual(self.state(snap_enabled=False)["disabled_targets"], ["snap"])
+        folder = self.release / "snap"
+        folder.mkdir()
+        name = snap_release.package_name(VERSION)
+        package = folder / name
+        package.write_bytes(b"fixture Snap bytes")
+        state = snap_release.candidate_state(folder, VERSION, REVISION)
+        (folder / "candidate.json").write_text(json.dumps(state))
+        (folder / (name + ".sha256")).write_text(f"{state['files'][0]['sha256']}  {name}\n")
+        selected = self.state(snap_enabled=True, snap_id="3")
+        self.assertEqual(selected["selected_targets"], ["linux", "windows", "snap"])
+        self.assertEqual(selected["platforms"]["snap"]["artifact_id"], "3")
+        self.assertIn("snap-store", selected["destinations"])
+        for values in ({"snap_enabled":False}, {"snap_enabled":True}, {"snap_enabled":True,"snap_id":"2"},
+                       {"snap_enabled":False,"snap_id":"3"}, {"snap_enabled":1,"snap_id":"3"}):
+            with self.subTest(values=values), self.assertRaises(ValueError):self.state(**values)
+        package.write_bytes(b"wrong")
+        with self.assertRaises(ValueError):self.state(snap_enabled=True,snap_id="3")
+
     def test_missing_and_duplicate_identities(self):
         for args in ({"linux_id": "2"}, {"run_id": "0"}, {"windows_id": ""},
                      {"revision": "bad"}, {"version": "1.2.4"}):

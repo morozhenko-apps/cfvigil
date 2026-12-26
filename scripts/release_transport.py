@@ -7,6 +7,7 @@ import re
 import unicodedata
 
 from r2_release import VERSION, COMMIT, digest, platform_files, safe_file
+from snap_release import snapshot as snap_snapshot
 
 ID = re.compile(r"[1-9][0-9]{0,19}\Z")
 SHA = re.compile(r"[a-f0-9]{64}\Z")
@@ -40,13 +41,17 @@ def notes_for(path, version):
     return {"en": note}
 
 
-def frozen(release, notes, version, revision, run_id, linux_id, windows_id):
+def frozen(release, notes, version, revision, run_id, linux_id, windows_id, snap_enabled=None, snap_id=""):
+    if (snap_enabled is not None and type(snap_enabled) is not bool) or (snap_enabled is not True and snap_id):
+        raise ValueError("Invalid Snap release selection")
     if not VERSION.fullmatch(version) or not COMMIT.fullmatch(revision):
         raise ValueError("Invalid release source identity")
     ids = {"linux": linux_id, "windows": windows_id}
-    if not all(ID.fullmatch(value) for value in (run_id, *ids.values())) or linux_id == windows_id:
+    if snap_enabled:
+        ids["snap"] = snap_id
+    if not all(isinstance(value, str) and ID.fullmatch(value) for value in (run_id, *ids.values())) or len(set(ids.values())) != len(ids):
         raise ValueError("Invalid release artifact identities")
-    if release.is_symlink() or not release.is_dir() or {p.name for p in release.iterdir()} != set(PLATFORMS):
+    if release.is_symlink() or not release.is_dir() or {p.name for p in release.iterdir()} != set(ids):
         raise ValueError("Unexpected release platform directories")
     platforms = {}
     for platform in PLATFORMS:
@@ -59,15 +64,18 @@ def frozen(release, notes, version, revision, run_id, linux_id, windows_id):
             "files": {name: {"size": safe_file(path), "sha256": digest(path)}
                       for name, path in sorted(files.items())},
         }
+    if snap_enabled:
+        platforms["snap"] = {"artifact_id": snap_id, "verified": True,
+                             "files": snap_snapshot(release / "snap", version, revision)}
     return {
         "schema": 1, "product": "CFVigil", "tag": "v" + version, "version": version,
         "source_revision": revision, "run_id": run_id,
-        "selected_targets": list(PLATFORMS), "disabled_targets": [],
+        "selected_targets": list(ids), "disabled_targets": ["snap"] if snap_enabled is False else [],
         "platforms": platforms, "notes": notes_for(notes, version),
         "destinations": {
             name: {"artifact_delivery": "pending", "metadata_delivery": "pending",
                    "baseline": None, "visibility": "unknown"}
-            for name in ("r2", "github-release")
+            for name in ("r2", "github-release", "snap-store") if name != "snap-store" or snap_enabled
         },
     }
 
@@ -94,13 +102,16 @@ def main():
     parser.add_argument("--windows-id")
     parser.add_argument("--manifest", type=Path)
     parser.add_argument("--sha")
+    parser.add_argument("--snap-enabled", choices=("true", "false"))
+    parser.add_argument("--snap-id", default="")
     args = parser.parse_args()
     try:
         if args.command == "notes":
             notes_for(args.notes, args.version)
             return 0
         state = frozen(args.release, args.notes, args.version, args.revision, args.run_id,
-                       args.linux_id, args.windows_id)
+                       args.linux_id, args.windows_id,
+                       None if args.snap_enabled is None else args.snap_enabled == "true", args.snap_id)
         if args.command == "create":
             write_manifest(args.manifest, state)
         else:

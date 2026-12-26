@@ -433,6 +433,29 @@ class PublicationFixture(unittest.TestCase):
         self.assertEqual(client.writes, initial)
         self.assertTrue(destination.exists())
 
+    def test_same_version_native_retry_preserves_verified_signed_snap_pair(self):
+        from public_release_manifest import append_snap_pair
+        client, _, destination = self.offline_publication()
+        original = client.objects[release.PREFIX+"latest.json"][0]
+        pair=[]
+        for format_, extension in (("snap","snap"),("snap-assert","assert")):
+            relative=f"linux/cfvigil_{VERSION}_amd64.{extension}"
+            content=("fixture-"+format_).encode()
+            client.objects[release.PREFIX+relative]=(content,{"sha256":sha(content)})
+            pair.append(dict(platform="linux",arch="x64",flavor="desktop",format=format_,
+                             url=release.BASE+relative,size=len(content),sha256=sha(content)))
+        amended=append_snap_pair(original,pair)
+        raw=(json.dumps(amended,indent=2,sort_keys=True)+"\n").encode()
+        client.objects[release.PREFIX+"latest.json"]=(raw,{"sha256":sha(raw)})
+        initial=list(client.writes)
+        destination.unlink()
+        (destination.parent / "cfvigil-latest-publish.json").unlink()
+        with patch.object(release,"exact_public_stream",side_effect=lambda url:io.BytesIO(client.objects[release.PREFIX+url.removeprefix(release.BASE)][0])):
+            _, _, destination = self.offline_publication(client_override=client)
+        self.assertEqual(client.writes,initial)
+        self.assertEqual(client.objects[release.PREFIX+"latest.json"][0],raw)
+        self.assertTrue(destination.exists())
+
     def legacy_pointer(self):
         immutable, _, _ = self.planned()
         current = release.latest_manifest(immutable, VERSION, COMMIT)

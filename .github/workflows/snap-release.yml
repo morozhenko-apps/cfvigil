@@ -1,0 +1,77 @@
+name: Snap independent release admission
+# Read-only provider acceptance preparation. No credentials or store mutation.
+on:
+  workflow_dispatch:
+    inputs:
+      release_run_id:
+        description: Completed verified protected tag release workflow run ID
+        required: true
+        type: string
+      verify_store_revision:
+        description: Existing public Store revision to download and verify (optional)
+        required: false
+        type: string
+        default: ''
+permissions:
+  contents: read
+  actions: read
+concurrency:
+  group: cfvigil-snap-release-admission
+  cancel-in-progress: false
+jobs:
+  admit:
+    if: github.ref == 'refs/heads/main' || github.ref == 'refs/heads/dev'
+    runs-on: ubuntu-24.04
+    timeout-minutes: 30
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # actions/checkout@v7.0.1
+        with:
+          persist-credentials: false
+      - name: Select exact completed protected release and frozen transport
+        id: select
+        env:
+          GH_TOKEN: ${{ github.token }}
+          RELEASE_RUN_ID: ${{ inputs.release_run_id }}
+        run: |
+          set -Eeuo pipefail
+          RESULT=$(python3 scripts/snap_release_admission.py --run-id "$RELEASE_RUN_ID")
+          SNAP_ID=$(jq -er '."cfvigil-release-snap"' <<< "$RESULT")
+          MANIFEST_ID=$(jq -er '."cfvigil-release-manifest"' <<< "$RESULT")
+          [[ "$SNAP_ID" =~ ^[1-9][0-9]*$ && "$MANIFEST_ID" =~ ^[1-9][0-9]*$ ]]
+          printf 'snap_id=%s\nmanifest_id=%s\n' "$SNAP_ID" "$MANIFEST_ID" >> "$GITHUB_OUTPUT"
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # actions/download-artifact@v8.0.2
+        with:
+          github-token: ${{ github.token }}
+          run-id: ${{ inputs.release_run_id }}
+          artifact-ids: ${{ steps.select.outputs.snap_id }}
+          path: ${{ runner.temp }}/admitted-snap
+          merge-multiple: true
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # actions/download-artifact@v8.0.2
+        with:
+          github-token: ${{ github.token }}
+          run-id: ${{ inputs.release_run_id }}
+          artifact-ids: ${{ steps.select.outputs.manifest_id }}
+          path: ${{ runner.temp }}/admitted-manifest
+          merge-multiple: true
+      - name: Verify the exact stable-grade input, not a development candidate
+        env:
+          GH_TOKEN: ${{ github.token }}
+          RELEASE_RUN_ID: ${{ inputs.release_run_id }}
+        run: |
+          set -Eeuo pipefail
+          python3 scripts/snap_release_admission.py --run-id "$RELEASE_RUN_ID" \
+            --folder "$RUNNER_TEMP/admitted-snap" --manifest "$RUNNER_TEMP/admitted-manifest/manifest.json"
+      - name: Verify exact downloaded Store package and authenticated assertions
+        if: inputs.verify_store_revision != ''
+        env:
+          GH_TOKEN: ${{ github.token }}
+          RELEASE_RUN_ID: ${{ inputs.release_run_id }}
+          STORE_REVISION: ${{ inputs.verify_store_revision }}
+        run: |
+          set -Eeuo pipefail
+          [[ "$STORE_REVISION" =~ ^[1-9][0-9]{0,15}$ ]]
+          mkdir -m 700 "$RUNNER_TEMP/signed-snap"
+          ( cd "$RUNNER_TEMP/signed-snap" && snap download cfvigil --revision "$STORE_REVISION" )
+          python3 scripts/snap_release_admission.py --run-id "$RELEASE_RUN_ID" \
+            --folder "$RUNNER_TEMP/admitted-snap" --manifest "$RUNNER_TEMP/admitted-manifest/manifest.json" \
+            --signed-folder "$RUNNER_TEMP/signed-snap" --store-revision "$STORE_REVISION" --signed-install
