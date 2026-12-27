@@ -94,7 +94,11 @@ impl Tray for CFVigilTray {
 
 pub fn install(app: &mut App) -> Result<(), Box<dyn std::error::Error>> {
     let locale = app.state::<AppState>().language.lock().unwrap().locale.clone();
-    let handler = CFVigilTray { app: app.handle().clone(), locale }.spawn()?;
+    let tray = CFVigilTray { app: app.handle().clone(), locale };
+    #[cfg(feature = "flatpak-portal")]
+    let handler = tray.disable_dbus_name(true).spawn()?;
+    #[cfg(not(feature = "flatpak-portal"))]
+    let handler = tray.spawn()?;
     app.manage(handler);
     Ok(())
 }

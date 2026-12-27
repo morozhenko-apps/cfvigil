@@ -45,3 +45,11 @@ test("Flatpak portal diagnostics are stable and localized in every supported loc
     }
   }
 });
+
+
+test("Flatpak tray uses the existing confined watcher registration without altering native or Snap", () => {
+  const tray = read("apps/desktop/src-tauri/src/linux_tray.rs");
+  assert.match(tray, /#\[cfg\(feature = "flatpak-portal"\)\]\s*let handler = tray\.disable_dbus_name\(true\)\.spawn\(\)\?/);
+  assert.match(tray, /#\[cfg\(not\(feature = "flatpak-portal"\)\)\]\s*let handler = tray\.spawn\(\)\?/);
+  assert.match(tray, /app\.manage\(handler\);/);
+});
