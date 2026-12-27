@@ -123,6 +123,45 @@ explicit disconnect; purge removed the app-owned data. This qualifies only
 the tested unsigned packages, not subsequent source revisions, signed Store
 installation or live provider monitoring.
 
+## Confined Flatpak client capability
+
+The optional Linux-only `flatpak-portal` build feature targets the existing
+reverse-DNS application identity. It is mutually exclusive with `snap-portal`
+and absent from the normal native builds. Verify the application identity from
+the sandbox-provided `/.flatpak-info` and its private XDG data, configuration
+and cache paths before starting the confined client. Select libsecret's
+per-application encrypted file backend before initializing the app and reject
+host-service selection and test overrides. Reuse verified credential writes
+and erasure; keep the Flatpak, Snap and native storage identities distinct.
+Missing, locked or refused credentials fail closed; no automatic migration or
+fallback to the native vault. The standard desktop and Snap paths retain their
+existing credential and login-start behavior.
+
+The Flatpak package requests login startup through the XDG Background portal
+only when the user explicitly selects a change in Settings. The portal does
+not expose a current registration getter. Leave unchanged is the default,
+not an assumed off state. The request uses the installed desktop entry,
+requires a matched, typed response from the exact portal request, and only
+confirms the requested immediate outcome. Denial, cancellation, timeout or
+malformed replies do not imply success. The last accepted request is not a
+persistent or current-state guarantee; external permission changes remain
+unknown. Native and Snap retain the existing registration readback and
+checkbox. Account changes remain serialized independently of a Flatpak
+permission prompt; monitoring should not wait on that prompt.
+
+Verify both confined build features independently and the ordinary native
+build, including exact package identity, credential errors and replacement,
+explicit startup actions, unchanged drafts, request correlation and response
+classification. Actual installed Flatpak acceptance requires a disposable
+desktop: no native data or credential access, an available Secret portal and
+explicit refusal/unavailable cases, persisted encrypted credential operations
+across restart, real Wayland/X11 interaction, granted/denied/absent Background
+portal behavior, actual login startup and opt-out, package refresh/removal.
+Source gates do not establish this runtime acceptance. No Flathub manifest,
+submission, publication or new supported delivery channel is part of this
+client feature. Revert the isolated capability independently of native
+and Snap distribution.
+
 ## Protected Snap release preparation
 
 Keep the Snap build selection disabled in the reviewed `release/snap.json`
