@@ -15,6 +15,16 @@
   <url type="bugtracker">https://github.com/morozhenko-apps/cfvigil/issues</url>
   <developer id="com.morozhenko"><name>Stanislav Moseyko</name></developer>
   <content_rating type="oars-1.1" />
+  <screenshots>
+    <screenshot type="default">
+      <image type="source" width="650" height="575">https://media.morozhenko.com/screenshots/cfvigil/1.0.0/01-deployment-history.png</image>
+      <caption>Deployment and event history</caption>
+    </screenshot>
+    <screenshot>
+      <image type="source" width="650" height="575">https://media.morozhenko.com/screenshots/cfvigil/1.0.0/03-incident-filter.png</image>
+      <caption>Filter the event history to incidents</caption>
+    </screenshot>
+  </screenshots>
   <releases>
     <release version="1.1.1" date="2026-12-26" />
     <release version="1.1.0" date="2026-12-25" />
