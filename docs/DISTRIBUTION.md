@@ -110,10 +110,18 @@ upgrade (1.1.1 source revision `6748d219`) also passed in a disposable Ubuntu
 protected credential persistence and readback, autostart of the upgraded
 revision after normal login, explicit disconnect, autostart opt-out and purge
 preserving the native settings and credential-store sentinel. With networking
-disabled, unavailable provider data stayed unknown. This qualifies only the
-tested unsigned packages; subsequent source revisions, absent-keyring behavior
-in 1.1.1, signed Store installation and live provider monitoring remain
-unverified.
+disabled, unavailable provider data stayed unknown. The same 1.1.1 candidate passed an additional isolated GNOME Wayland and
+X11 check: a missing login keyring refused connection without writing a
+credential or retaining a configured account; explicit cancellation of the
+locked-keyring prompt reported unavailable credentials. With the login
+keyring available, a synthetic credential was created, replaced and read
+back after process restart. The revision-independent encrypted file remained
+owner-only and contained neither plaintext fixture value; an independent
+native credential sentinel remained unchanged during replacement. The X11
+session confirmed tray activation, unknown offline counts, Settings and
+explicit disconnect; purge removed the app-owned data. This qualifies only
+the tested unsigned packages, not subsequent source revisions, signed Store
+installation or live provider monitoring.
 
 ## Protected Snap release preparation
 
