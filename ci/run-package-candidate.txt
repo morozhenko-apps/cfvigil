@@ -1,1 +1,1 @@
-Fedora 45 RPM acceptance image refresh for 1.1.0
+Revalidate the unpublished 1.1.1 Linux packages using the signed Fedora release archive. No publication.

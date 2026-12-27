@@ -1,1 +1,1 @@
-Validate CFVigil 1.1.0 unpublished candidate with exact version, source provenance and required package checks. No publication.
+Revalidate the unpublished 1.1.1 Windows NSIS package after the cross-platform contract test correction. No publication.

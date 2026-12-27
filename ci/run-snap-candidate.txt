@@ -1,3 +1,1 @@
-Build and verify the isolated confined Snap 1.1.1 candidate; no installation or publication.
-
-Qualify cross-version upgrade from the reviewed 1.1.0 strict candidate, with portal credential and native-data isolation. Runtime acceptance remains a separate gate.
+Build and verify the unpublished 1.1.1 strict Snap candidate on the final release candidate source. Prior isolated runtime acceptance remains separate; no publication.

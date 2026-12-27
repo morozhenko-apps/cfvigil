@@ -57,7 +57,7 @@ blocks acceptance but retains already verified candidate files for one day.
 Graphical launch and a real previous-version upgrade remain separate gates. Revert the candidate-only implementation and
 its contract independently; existing DEB/AppImage and APT delivery are retained.
 
-The native RPM transaction runs on GitHub-hosted dev candidates and the exact-version tag-push release workflow after main-head admission; arbitrary branches, mismatched tags and non-release tag workflows remain refused. The shared native RPM transaction gate uses the official Fedora 45 Linux amd64 image pinned by manifest digest. When an immutable image becomes unavailable before the transaction can start, use the same verified official Fedora 45 manifest digest from Security's canonical contract for the RPM and signed COPR native acceptance gates, after verifying the manifest and config identities. Registry retention remains an external prerequisite. Keep the existing Fedora major, signatures, RPM checks and separate Tumbleweed gate. This is a runner prerequisite repair, not proof of package installation. See [Security's distribution plan](https://github.com/morozhenko-apps/security/blob/dev/plans/DISTRIBUTION.md).
+The native RPM transaction runs on GitHub-hosted dev candidates and the exact-version tag-push release workflow after main-head admission; arbitrary branches, mismatched tags and non-release tag workflows remain refused. RPM and signed COPR native acceptance use the canonical fixed, Fedora-release-signed 45-1.4 x86_64 OCI archive helper, verify its exact release checksum and image config, and run only that verified local image without registry fallback. Keep the existing Fedora major, signatures, RPM checks and separate Tumbleweed gate. Review and synchronize approved new signed image bytes through [Security's distribution plan](https://github.com/morozhenko-apps/security/blob/dev/plans/DISTRIBUTION.md); archive admission is not proof of package installation.
 
 The same admitted archive and checksum feed local COPR and OBS source-RPM recipes and the AUR package recipe. Validate the real source RPM and exact source inventory, the AUR package staging, and the isolated native Arch install, reinstall, ownership and removal. The common recipe readers retain historical archive compatibility and propagate the current upstream AppStream bytes exactly. Recipe verification is offline/prepublication; no provider credentials, submission or release pointer changes are introduced. Revert the candidate recipe gates independently of the established DEB/AppImage and APT delivery.
 
@@ -210,8 +210,11 @@ provider calls, Store packaging and Flathub acceptance remain unverified.
 
 ## Protected Snap release preparation
 
-Keep the Snap build selection disabled in the reviewed `release/snap.json`
-until the owner separately approves activation. When selected, the tag-only
+The reviewed `release/snap.json` selects Snap for the authorized 1.1.1
+release. Selection does not publish or deliver anything by itself. Before
+creating the release tag on the exact reviewed main revision, require the
+protected read-only Edge credential and inventory preflight to succeed.
+When selected, the tag-only
 protected release builds a distinct locked `snap-portal` variant with stable
 grade and strict confinement, using the same staged assets and metadata
 checks as the development pilot. The aggregate gate must verify the exact
@@ -249,10 +252,19 @@ closed. A missing matching revision after a possible or unverified submission
 never authorizes another upload. A proven absence and no previous submission
 is only a first-submission candidate for separate owner review. Existing
 matching pending, rejected or not-on-Edge revisions are distinct read-only
-outcomes; none triggers a retry or promotion. This classifier has no credential
-loader, provider client, mutation command or workflow entrypoint. A future
-protected writer must prove completeness and previous-attempt history and
-recheck provider state immediately before its separately approved action.
+outcomes; none triggers a retry or promotion. Keep the classifier independent
+of the provider client. A separate main-only protected Edge workflow admits a
+completed tag release, verifies a short-lived package- and Edge-scoped Store
+credential, and reads all revision history and the current channel map before
+and immediately before submission. A fresh explicitly attested first attempt
+requires no previous writer run for the release; any ambiguous previous attempt
+is read-only. Serialize the workflow without cancellation, disable transport
+retries, and permit a single exact-package upload to latest/edge only. An
+uncertain upload is reconciled, never retried. Verify the resulting signed
+pair and signature-enforced installation independently using the read-only
+admission workflow. Credentials, provider identities and raw responses are
+not release artifacts. The writer does not activate the Snap release selector,
+stable publication or direct R2 delivery.
 An expired frozen release input remains a blocker; reconcile the provider
 instead of regenerating accepted bytes. Edge pair verification alone is not
 a signed native installation result and must not promote stable. The signed-pair R2 writer requires the exact trusted Store revision,

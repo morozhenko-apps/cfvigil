@@ -1,7 +1,6 @@
 #!/usr/bin/env bash
 # Read-only native COPR repository acceptance, in a disposable Fedora 45 container.
 set -Eeuo pipefail
-FEDORA='quay.io/fedora/fedora@sha256:a902c83c2c6880bc8db135c12e27e16e201ece0a80e56dcf62f8803ae8540552'
 refuse() { printf 'COPR acceptance refused: %s\n' "$1" >&2; exit 1; }
 valid_identity() {
   [[ "$1" =~ ^(0|[1-9][0-9]*)\.(0|[1-9][0-9]*)\.(0|[1-9][0-9]*)$ && ${#1} -le 32 &&
@@ -118,7 +117,10 @@ owner="$GITHUB_RUN_ID-$GITHUB_RUN_ATTEMPT"; name="copr-acceptance-$owner"
 script=$(realpath "$0")
 helper="$(dirname "$script")/copr_public_download.py"
 [[ -f "$helper" && ! -L "$helper" ]] || refuse 'missing exact public download verifier'
-if ! timeout --signal=TERM --kill-after=30s 25m docker run --rm --platform linux/amd64 --name "$name" \
+fedora_helper="$(dirname "$script")/fedora_release_image.sh"
+FEDORA=$(bash "$fedora_helper" prepare copr)
+trap 'bash "$fedora_helper" cleanup copr' EXIT
+if ! timeout --signal=TERM --kill-after=30s 25m docker run --rm --platform linux/amd64 --pull=never --name "$name" \
     --security-opt=no-new-privileges --label "org.copr-acceptance.owner=$owner" \
     --mount "type=bind,source=$script,target=/acceptance.sh,readonly" \
     --mount "type=bind,source=$helper,target=/copr-download.py,readonly" \
@@ -129,3 +131,5 @@ if ! timeout --signal=TERM --kill-after=30s 25m docker run --rm --platform linux
   fi
   refuse 'native transaction failed'
 fi
+bash "$fedora_helper" cleanup copr
+trap - EXIT
