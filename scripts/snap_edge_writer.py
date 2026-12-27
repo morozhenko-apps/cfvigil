@@ -23,6 +23,20 @@ ACL = {"package_access", "package_push", "package_release"}
 WORKFLOW = ".github/workflows/snap-edge.yml"
 TITLE = "CFVigil Edge first submission "
 MAX_JSON = 1024 * 1024
+MAX_REVISIONS = 500
+# Emit only these fixed categories in read-only preflight, not exception text
+# or raw Store responses. The submit path retains its uncertainty warning.
+PREFLIGHT_CATEGORIES = {
+    "edge-main-only", "edge-preflight-args", "store-credential-missing",
+    "store-credential-scope", "store-expiry-missing", "store-expiry-null",
+    "store-expiry-malformed", "store-expiry-non-utc", "store-expiry-expired",
+    "store-expiry-over-bound", "store-identity", "store-channel-map",
+    "store-history-bound", "store-history-revision", "store-history-detail",
+    "store-channel-revision", "store-channel-map-incomplete",
+    "store-channel-identity", "store-edge-nonstandard", "store-inventory-changed",
+    "store-read-path", "store-read-whoami-status", "store-read-channel-map-status",
+    "store-read-history-status", "store-read-revision-status", "store-response-size",
+}
 RUN_ID = re.compile(r"[1-9][0-9]{0,19}\Z")
 REVISION_FIELDS = ("revision", "version", "sha3-384", "size", "grade",
                    "confinement", "base", "architectures", "status")
@@ -38,11 +52,25 @@ def validate_scope(raw, snap_id, *, now):
             and len(raw["permissions"]) == len(ACL) and set(raw["permissions"]) == ACL
             and raw.get("packages") == [snap_id]
             and raw.get("channels") == [CHANNEL], "store-credential-scope")
-    expires = raw.get("expires")
-    require(type(expires) is str and len(expires) <= 40, "store-credential-expiry")
-    expiry = datetime.fromisoformat(expires.replace("Z", "+00:00"))
-    require(expiry.utcoffset() == timedelta(0) and now < expiry <= now + timedelta(days=7),
-            "store-credential-expiry")
+    require("expires" in raw, "store-expiry-missing")
+    expires = raw["expires"]
+    require(expires is not None, "store-expiry-null")
+    require(type(expires) is str and len(expires) <= 40
+            and re.fullmatch(r"[0-9]{4}-[0-9]{2}-[0-9]{2}T[0-9]{2}:[0-9]{2}:[0-9]{2}"
+                             r"(?:\.[0-9]{1,6})?(?:Z|[+-][0-9]{2}:[0-9]{2})?", expires),
+            "store-expiry-malformed")
+    try:
+        expiry = datetime.fromisoformat(expires.replace("Z", "+00:00"))
+    except ValueError:
+        raise ValueError("store-expiry-malformed") from None
+    # The Store API declares UTC only. Snapcraft appends Z to the raw whoami
+    # timestamp; the complete timezone-less provider form is also explicitly UTC.
+    if expiry.tzinfo is None:
+        expiry = expiry.replace(tzinfo=timezone.utc)
+    require(expiry.utcoffset() == timedelta(0) and not expires.endswith("-00:00"),
+            "store-expiry-non-utc")
+    require(now < expiry, "store-expiry-expired")
+    require(expiry <= now + timedelta(days=7), "store-expiry-over-bound")
 
 
 def read_inventory(get, *, now):
@@ -58,11 +86,12 @@ def read_inventory(get, *, now):
                     for c in view["snap"]["channels"]) == 1, "store-channel-map")
     snap_id = require_identity(view["snap"].get("id"))
     validate_scope(scope, snap_id, now=now)
+    # The documented default is the maximum page size. A successful short
+    # page is exhausted; a full page is not evidence of complete history.
     # Never filter architectures: a conflicting non-amd64 revision is a blocker.
     endpoint = f"/dev/api/snaps/{snap_id}/history"
-    history = get(endpoint + "?page=1&size=500")
-    require(type(history) is list and len(history) < 500
-            and get(endpoint + "?page=2&size=500") == [], "store-history-bound")
+    history = get(endpoint)
+    require(type(history) is list and len(history) < MAX_REVISIONS, "store-history-bound")
     revisions = {}
     for entry in history:
         number = entry["revision"]
@@ -156,10 +185,19 @@ def client_reader():
         ephemeral=True, file_fallback=False)
 
     def get(path):
-        require(path.startswith(("/api/v2/", "/dev/api/snaps/")), "store-read-path")
+        if path == "/api/v2/tokens/whoami":
+            endpoint = "whoami"
+        elif path == "/api/v2/snaps/cfvigil/channel-map":
+            endpoint = "channel-map"
+        elif re.fullmatch(r"/dev/api/snaps/[A-Za-z0-9]{32}/history", path):
+            endpoint = "history"
+        elif re.fullmatch(r"/api/v2/snaps/cfvigil/revisions/[1-9][0-9]{0,15}", path):
+            endpoint = "revision"
+        else:
+            raise ValueError("store-read-path")
         with client.request("GET", DASHBOARD + path, headers={"Accept": "application/json"},
                             timeout=(10, 30), allow_redirects=False, stream=True) as response:
-            require(response.status_code == 200, "store-read-status")
+            require(response.status_code == 200, f"store-read-{endpoint}-status")
             raw = bytearray()
             for chunk in response.iter_content(chunk_size=65536):
                 raw.extend(chunk)
@@ -211,7 +249,12 @@ def main():
         print(json.dumps({key: result[key] for key in ("version", "status", "revision",
                                                        "signed_install_verified")}))
         require(result["status"] == "edge-pair-required", "edge-readback-pending")
-    except Exception:
+    except Exception as error:
+        if args.preflight:
+            category = (error.args[0] if type(error) is ValueError and len(error.args) == 1
+                        and type(error.args[0]) is str and error.args[0] in PREFLIGHT_CATEGORIES
+                        else "store-preflight-refused")
+            parser.exit(2, f"Protected Edge read-only preflight refused: {category}.\n")
         parser.exit(2, "Protected Edge gate refused or submission is uncertain; reconcile, never retry.\n")
 
 

@@ -1,5 +1,7 @@
 """Protected Edge adapter and one-attempt sequencing contracts; no live I/O."""
 from copy import deepcopy
+from contextlib import redirect_stderr
+import io
 import json
 import os
 import subprocess
@@ -32,8 +34,7 @@ class InventoryTests(unittest.TestCase):
         self.endpoint = f"/dev/api/snaps/{ID}/history"
         self.data = {"/api/v2/tokens/whoami": self.scope,
                      "/api/v2/snaps/cfvigil/channel-map": self.channel,
-                     self.endpoint + "?page=1&size=500": [],
-                     self.endpoint + "?page=2&size=500": []}
+                     self.endpoint: []}
 
     def read(self):
         return writer.read_inventory(self.data.__getitem__, now=NOW)
@@ -56,11 +57,60 @@ class InventoryTests(unittest.TestCase):
                     self.read()
                 self.scope[key] = old
 
+    def test_given_complete_provider_utc_expiry_when_read_then_accepted(self):
+        for value in ("2026-12-28T00:00:00", "2026-12-28T00:00:00Z",
+                      "2026-12-28T00:00:00+00:00", "2026-12-28T00:00:00.123456",
+                      "2027-01-03T00:00:00Z"):
+            with self.subTest(value=value):
+                self.scope["expires"] = value
+                self.assertEqual(self.read()["revisions"], [])
+
+    def test_given_invalid_or_out_of_scope_expiry_when_read_then_refused(self):
+        cases = [
+            (None, "store-expiry-null"), (123, "store-expiry-malformed"),
+            ("2026-12-28", "store-expiry-malformed"),
+            ("2026-12-28T00:00", "store-expiry-malformed"),
+            ("2026-12-28 00:00:00", "store-expiry-malformed"),
+            ("2026-12-28T00:00:00.1234567Z", "store-expiry-malformed"),
+            ("2026-02-30T00:00:00Z", "store-expiry-malformed"),
+            ("2026-12-28T00:00:00+01:00", "store-expiry-non-utc"),
+            ("2026-12-28T00:00:00-00:00", "store-expiry-non-utc"),
+            ("2026-12-27T00:00:00", "store-expiry-expired"),
+            ("2026-12-26T23:59:59Z", "store-expiry-expired"),
+            ("2027-01-03T00:00:00.000001Z", "store-expiry-over-bound"),
+        ]
+        for value, category in cases:
+            with self.subTest(value=value), self.assertRaisesRegex(ValueError, f"^{category}$"):
+                self.scope["expires"] = value
+                self.read()
+        del self.scope["expires"]
+        with self.assertRaisesRegex(ValueError, "^store-expiry-missing$"):
+            self.read()
+
+    def test_given_default_history_when_read_then_no_query_or_second_page(self):
+        requested = []
+        def get(path):
+            requested.append(path)
+            return self.data[path]
+        writer.read_inventory(get, now=NOW)
+        self.assertEqual(requested, ["/api/v2/tokens/whoami",
+                                    "/api/v2/snaps/cfvigil/channel-map", self.endpoint])
+        for bad in ([{}] * 500, None, {"revisions": []}):
+            self.data[self.endpoint] = bad
+            with self.subTest(bad_type=type(bad)), self.assertRaisesRegex(ValueError, "^store-history-bound$"):
+                writer.read_inventory(get, now=NOW)
+        def unavailable(path):
+            if path == self.endpoint:
+                raise OSError("synthetic transport failure")
+            return self.data[path]
+        with self.assertRaises(OSError):
+            writer.read_inventory(unavailable, now=NOW)
+
     def add_revision(self):
         row = {"revision": 7, "version": "1.1.1", "sha3-384": "a"*96, "size": 123,
                "grade": "stable", "confinement": "strict", "base": "core24",
                "architectures": ["amd64"], "status": "Published"}
-        self.data[self.endpoint + "?page=1&size=500"] = [{"revision": 7, "version": "1.1.1"}]
+        self.data[self.endpoint] = [{"revision": 7, "version": "1.1.1"}]
         self.data["/api/v2/snaps/cfvigil/revisions/7"] = {"revision": row}
         self.channel["revisions"] = [deepcopy(row)]
         self.channel["channel-map"] = [{"channel": "latest/edge", "architecture": "amd64",
@@ -75,9 +125,10 @@ class InventoryTests(unittest.TestCase):
 
     def test_given_incomplete_conflicting_inventory_when_read_then_refuse(self):
         mutations = [
-            lambda: self.data.update({self.endpoint + "?page=2&size=500": [{"revision": 8}]}),
-            lambda: self.data.update({self.endpoint + "?page=1&size=500": [{}]*500}),
-            lambda: self.data[self.endpoint + "?page=1&size=500"].append({"revision": 7, "version": "1.1.1"}),
+            lambda: self.data.update({self.endpoint: None}),
+            lambda: self.data.update({self.endpoint: {"revisions": []}}),
+            lambda: self.data.update({self.endpoint: [{}]*500}),
+            lambda: self.data[self.endpoint].append({"revision": 7, "version": "1.1.1"}),
             lambda: self.data["/api/v2/snaps/cfvigil/revisions/7"]["revision"].update(version="1.1.0"),
             lambda: self.channel["revisions"][0].update(size=999),
             lambda: self.channel["channel-map"][0].update(revision=8),
@@ -202,6 +253,24 @@ class UploadAdapterTests(unittest.TestCase):
         self.assertEqual(kwargs["stdout"], subprocess.DEVNULL)
         self.assertEqual(kwargs["stderr"], subprocess.DEVNULL)
         self.assertEqual(kwargs["stdin"], subprocess.DEVNULL)
+
+
+class PreflightDiagnosticTests(unittest.TestCase):
+    def test_given_provider_errors_when_preflight_then_only_allowlisted_category(self):
+        env = {"GITHUB_REF": "refs/heads/main", "GITHUB_EVENT_NAME": "workflow_dispatch",
+               "GITHUB_REPOSITORY": writer.REPOSITORY}
+        for error, expected in ((ValueError("store-expiry-non-utc"), "store-expiry-non-utc"),
+                                (ValueError("store-read-history-status"), "store-read-history-status"),
+                                (ValueError("synthetic private provider payload"), "store-preflight-refused"),
+                                (OSError("synthetic private transport payload"), "store-preflight-refused")):
+            with self.subTest(expected=expected), patch.dict(os.environ, env, clear=True), \
+                    patch.object(sys, "argv", ["writer", "--preflight"]), \
+                    patch.object(writer, "client_reader", side_effect=error):
+                stderr = io.StringIO()
+                with redirect_stderr(stderr), self.assertRaises(SystemExit) as result:
+                    writer.main()
+                self.assertEqual(result.exception.code, 2)
+                self.assertEqual(stderr.getvalue(), f"Protected Edge read-only preflight refused: {expected}.\n")
 
 
 class WorkflowTests(unittest.TestCase):
