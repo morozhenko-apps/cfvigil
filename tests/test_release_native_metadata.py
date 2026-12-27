@@ -58,6 +58,23 @@ class NativeMetadataBundleTests(unittest.TestCase):
         notes = json.loads((ROOT / "release/notes.json").read_text())
         self.assertEqual(notes["version"], VERSION)
 
+    def test_given_upstream_screenshots_when_inspected_then_exact_reviewed_captures_are_present(self):
+        root = ET.fromstring(METADATA_SOURCE.read_bytes())
+        screenshots = root.findall("screenshots/screenshot")
+        self.assertEqual(len(root.findall("screenshots")), 1)
+        self.assertEqual([shot.attrib for shot in screenshots], [{"type": "default"}, {}])
+        expected = [
+            ("01-deployment-history.png", "650", "575", "Deployment and event history"),
+            ("03-incident-filter.png", "650", "575", "Filter the event history to incidents"),
+        ]
+        self.assertEqual(len(screenshots), len(expected))
+        for shot, (name, width, height, caption) in zip(screenshots, expected):
+            self.assertEqual([child.tag for child in shot], ["image", "caption"])
+            image = shot.find("image")
+            self.assertEqual(image.attrib, {"type": "source", "width": width, "height": height})
+            self.assertEqual(image.text, "https://media.morozhenko.com/screenshots/cfvigil/1.0.0/" + name)
+            self.assertEqual(shot.findtext("caption"), caption)
+
     def test_given_exact_native_metadata_when_verifying_then_both_bundle_bytes_admitted(self):
         data = METADATA_SOURCE.read_bytes()
         with tempfile.TemporaryDirectory() as temp:
