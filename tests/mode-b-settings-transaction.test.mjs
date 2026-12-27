@@ -150,3 +150,24 @@ test("Given explicit disconnect When planned Then native receives empty account 
   assert.equal(result.args.accountId,"");
   assert.equal(result.args.token,null);
 });
+
+test("Given Flatpak startup state is unknown When applying other settings Then no portal request is made",()=>{
+  const prior={...OLD,autostart:null,autostartMode:"portal"};
+  for(const action of [undefined,null,"","other",true,false]) {
+    assert.equal(submit({portalAutostart:action,autostart:true},prior).changed,false);
+    assert.equal(submit({portalAutostart:action,language:"nl",autostart:true},prior).args.autostart,null);
+    assert.equal(submit({portalAutostart:action,token:"fixture-token"},prior).args.autostart,null);
+  }
+});
+
+test("Given Flatpak explicit startup request When applying Then only the selected requested boolean is sent",()=>{
+  const prior={...OLD,autostart:null,autostartMode:"portal"};
+  for (const [action,enabled] of [["enable",true],["disable",false]]) {
+    const result=submit({portalAutostart:action,autostart:!enabled},prior);
+    assert.equal(result.changed,true);
+    assert.equal(result.args.autostart,enabled);
+    assert.equal(result.args.token,null);
+    assert.equal(prior.autostart,null);
+    assert.equal(submit({portalAutostart:action},OLD).args.autostart,null);
+  }
+});

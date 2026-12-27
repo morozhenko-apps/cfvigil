@@ -12,7 +12,7 @@ import yaml
 ROOT = Path(__file__).resolve().parents[1]
 sys.path.insert(0, str(ROOT / 'scripts'))
 import snap_candidate
-SPEC = {'workflow': 'checks.yml', 'gate': 'stable', 'gate_name': 'Stable UI and Rust verification', 'workers': ['javascript', 'distribution', 'rust'], 'results': {'JS_RESULT': 'javascript', 'PYTHON_RESULT': 'distribution', 'RUST_RESULT': 'rust'}, 'budgets': {'scope': 5, 'javascript': 10, 'distribution': 10, 'rust': 20, 'stable': 5}, 'caches': 1, 'once': ['node --test tests/*.test.mjs', "python3 -m unittest discover -s tests -p 'test_release_*.py'", 'cargo check --locked -p cfvigil', 'cargo test --locked -p cfvigil', 'cargo check --locked -p cfvigil --features snap-portal', 'cargo test --locked -p cfvigil --features snap-portal snap_portal::tests']}
+SPEC = {'workflow': 'checks.yml', 'gate': 'stable', 'gate_name': 'Stable UI and Rust verification', 'workers': ['javascript', 'distribution', 'rust'], 'results': {'JS_RESULT': 'javascript', 'PYTHON_RESULT': 'distribution', 'RUST_RESULT': 'rust'}, 'budgets': {'scope': 5, 'javascript': 10, 'distribution': 10, 'rust': 20, 'stable': 5}, 'caches': 1, 'once': ['node --test tests/*.test.mjs', "python3 -m unittest discover -s tests -p 'test_release_*.py'", 'cargo check --locked -p cfvigil', 'cargo test --locked -p cfvigil', 'cargo check --locked -p cfvigil --features snap-portal', 'cargo test --locked -p cfvigil --features snap-portal snap_portal::tests', 'cargo check --locked -p cfvigil --features flatpak-portal', 'cargo test --locked -p cfvigil --features flatpak-portal flatpak_']}
 WRITER = "${{ github.ref == 'refs/heads/dev' && github.event_name != 'pull_request' }}"
 CACHE = 'Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0'
 

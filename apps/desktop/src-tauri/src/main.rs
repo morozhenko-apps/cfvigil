@@ -16,8 +16,22 @@ mod storage;
 mod resource_cache;
 #[cfg(all(feature = "snap-portal", not(target_os = "linux")))]
 compile_error!("snap-portal is Linux-only");
+#[cfg(all(feature = "flatpak-portal", not(target_os = "linux")))]
+compile_error!("flatpak-portal is Linux-only");
+#[cfg(all(feature = "snap-portal", feature = "flatpak-portal"))]
+compile_error!("confined package features are mutually exclusive");
+#[cfg(all(any(feature = "snap-portal", feature = "flatpak-portal"), target_os = "linux"))]
+mod portal_vault;
 #[cfg(all(feature = "snap-portal", target_os = "linux"))]
 mod snap_portal;
+#[cfg(all(feature = "flatpak-portal", target_os = "linux"))]
+mod flatpak_portal;
+#[cfg(all(feature = "flatpak-portal", target_os = "linux"))]
+mod flatpak_background;
+#[cfg(all(feature = "snap-portal", not(feature = "flatpak-portal"), target_os = "linux"))]
+use snap_portal as confined_portal;
+#[cfg(all(feature = "flatpak-portal", target_os = "linux"))]
+use flatpak_portal as confined_portal;
 #[cfg(test)]
 mod test_http;
 #[cfg(target_os = "linux")]
@@ -47,6 +61,7 @@ use std::{
     },
 };
 use tauri::{AppHandle, Emitter, Manager, State};
+#[cfg(not(feature = "flatpak-portal"))]
 use tauri_plugin_autostart::ManagerExt as _;
 #[cfg(not(target_os = "linux"))]
 use tauri::{
@@ -55,9 +70,9 @@ use tauri::{
     tray::{MouseButton, MouseButtonState, TrayIconBuilder, TrayIconEvent},
 };
 
-#[cfg(not(feature = "snap-portal"))]
+#[cfg(not(any(feature = "snap-portal", feature = "flatpak-portal")))]
 const KEYRING_SERVICE: &str = "com.morozhenko.cfvigil.cloudflare";
-#[cfg(not(feature = "snap-portal"))]
+#[cfg(not(any(feature = "snap-portal", feature = "flatpak-portal")))]
 const KEYRING_USER: &str = "cloudflare-api-token-v1";
 const CARD_WIDTH: f64 = 390.0;
 
@@ -170,6 +185,8 @@ struct AppState {
     ready: AtomicBool,
     pending: AtomicBool,
     refresh_lock: tokio::sync::Mutex<()>,
+    #[cfg(feature = "flatpak-portal")]
+    settings_lock: tokio::sync::Mutex<()>,
     config_revision: AtomicU64,
     poll_refresh: tokio::sync::watch::Sender<u64>,
     storage_warning: bool,
@@ -189,25 +206,25 @@ fn write_json<T: Serialize>(app: &AppHandle, name: &str, data: &T) -> Result<(),
     storage::write_atomic(&data_path(app, name)?, data, storage::MAX_JSON_BYTES)
 }
 
-#[cfg(not(feature = "snap-portal"))]
+#[cfg(not(any(feature = "snap-portal", feature = "flatpak-portal")))]
 fn token_entry() -> Result<keyring::Entry, String> {
     keyring::Entry::new(KEYRING_SERVICE, KEYRING_USER)
         .map_err(|_| msg::ERROR_CREDENTIAL_STORE.into())
 }
 
-#[cfg(not(feature = "snap-portal"))]
+#[cfg(not(any(feature = "snap-portal", feature = "flatpak-portal")))]
 fn load_token() -> Result<String, String> {
     token_entry()?
         .get_password()
         .map_err(|_| msg::ERROR_TOKEN_LOCKED.into())
 }
 
-#[cfg(feature = "snap-portal")]
+#[cfg(any(feature = "snap-portal", feature = "flatpak-portal"))]
 fn load_token() -> Result<String, String> {
-    snap_portal::read()?.ok_or_else(|| msg::ERROR_TOKEN_LOCKED.into())
+    confined_portal::read()?.ok_or_else(|| msg::ERROR_TOKEN_LOCKED.into())
 }
 
-#[cfg(not(feature = "snap-portal"))]
+#[cfg(not(any(feature = "snap-portal", feature = "flatpak-portal")))]
 fn token_status() -> Result<bool, String> {
     let entry = token_entry()?;
     match entry.get_password() {
@@ -217,19 +234,19 @@ fn token_status() -> Result<bool, String> {
     }
 }
 
-#[cfg(feature = "snap-portal")]
+#[cfg(any(feature = "snap-portal", feature = "flatpak-portal"))]
 fn token_status() -> Result<bool, String> {
-    snap_portal::read().map(|value| value.is_some_and(|token| !token.is_empty()))
+    confined_portal::read().map(|value| value.is_some_and(|token| !token.is_empty()))
 }
 
-#[cfg(not(feature = "snap-portal"))]
+#[cfg(not(any(feature = "snap-portal", feature = "flatpak-portal")))]
 fn store_token(secret: &str) -> Result<(), String> {
     token_entry()?.set_password(secret).map_err(|_| msg::ERROR_TOKEN_WRITE.into())
 }
 
-#[cfg(feature = "snap-portal")]
+#[cfg(any(feature = "snap-portal", feature = "flatpak-portal"))]
 fn store_token(secret: &str) -> Result<(), String> {
-    snap_portal::store(secret)
+    confined_portal::store(secret)
 }
 
 /// Check keyring presence without exposing a token string to the WebView.
@@ -413,7 +430,7 @@ fn commit_credential_transition(
     }
 }
 
-#[cfg(not(feature = "snap-portal"))]
+#[cfg(not(any(feature = "snap-portal", feature = "flatpak-portal")))]
 fn erase_token() -> Result<(), String> {
     match token_entry()?.delete_credential() {
         Ok(()) | Err(keyring::Error::NoEntry) => Ok(()),
@@ -421,9 +438,9 @@ fn erase_token() -> Result<(), String> {
     }
 }
 
-#[cfg(feature = "snap-portal")]
+#[cfg(any(feature = "snap-portal", feature = "flatpak-portal"))]
 fn erase_token() -> Result<(), String> {
-    snap_portal::erase()
+    confined_portal::erase()
 }
 
 fn account_history_filename(account_id: &str) -> Option<String> {
@@ -470,14 +487,23 @@ fn publish_connection(app: &AppHandle, state: &AppState, config: &Config, histor
 
 // No start-at-login entry is installed unless the user explicitly opts in.
 // Read the real platform registration, not a potentially stale JSON flag.
+#[cfg(not(feature = "flatpak-portal"))]
 #[tauri::command]
 fn get_autostart(app: AppHandle) -> Result<bool, String> {
     app.autolaunch().is_enabled()
         .map_err(|_| msg::ERROR_AUTOSTART_CHECK.into())
 }
 
+// The Background portal has no current-registration getter. The serialized
+// bool remains unchanged for native and Snap clients; only the Flatpak build
+// advertises explicit request mode.
+#[cfg(feature = "flatpak-portal")]
+#[tauri::command]
+fn get_autostart() -> &'static str { "portal" }
+
 // This controls *both* real OS autostart behavior and deterministic
 // failure injection. An unchanged state must never invoke native APIs.
+#[cfg(any(not(feature = "flatpak-portal"), test))]
 fn apply_autostart(
     requested: Option<bool>,
     read: impl FnOnce() -> Result<bool, String>,
@@ -489,6 +515,7 @@ fn apply_autostart(
     change(enabled)
 }
 
+#[cfg(not(feature = "flatpak-portal"))]
 fn update_autostart(app: &AppHandle, requested: Option<bool>) -> Result<(), String> {
     apply_autostart(
         requested,
@@ -562,6 +589,8 @@ async fn save_settings(
     }
     // Serialize credentials, settings and network reads: no request may use
     // an old account ID with a newly replaced OS-keyring token.
+    #[cfg(feature = "flatpak-portal")]
+    let _settings_guard = state.settings_lock.lock().await;
     let _refresh_guard = state.refresh_lock.lock().await;
     let previous = state.config.lock().unwrap().clone();
     let action = credential_action(&previous, &account_id, token);
@@ -612,8 +641,24 @@ async fn save_settings(
     }
     // Settings may have saved even when the OS prevents autostart updates.
     // Report the partial outcome instead of silently claiming success.
+    #[cfg(not(feature = "flatpak-portal"))]
     update_autostart(&app, autostart)
         .map_err(|message| format!("Connection settings saved; {message}"))?;
+    #[cfg(feature = "flatpak-portal")]
+    {
+        // Account writes remain serialized, but a user-facing permission
+        // prompt must not hold the Cloudflare network/credential guard.
+        drop(_refresh_guard);
+        if let Some(enabled) = autostart {
+            match flatpak_background::request(enabled).await {
+                flatpak_background::StartupOutcome::Granted => (),
+                flatpak_background::StartupOutcome::NotApproved =>
+                    return Err(msg::ERROR_FLATPAK_STARTUP_NOT_APPROVED.into()),
+                flatpak_background::StartupOutcome::Unknown =>
+                    return Err(msg::ERROR_FLATPAK_STARTUP_UNVERIFIED.into()),
+            }
+        }
+    }
     // Language is committed only after the primary settings have passed
     // validation and persistence. Never apply drafts on select.change.
     commit_language(&app, &state, language)?;
@@ -1282,12 +1327,18 @@ fn install_window_icons(app: &tauri::App) {
 }
 
 fn main() {
+    #[cfg(feature = "flatpak-portal")]
+    if !flatpak_portal::initialize() {
+        eprintln!("CFVigil Flatpak startup environment unavailable");
+        std::process::exit(1);
+    }
     #[cfg(target_os = "linux")]
     configure_gdk_for_native_wayland();
 
-    tauri::Builder::default()
-        .plugin(tauri_plugin_autostart::Builder::new().build())
-        .setup(|app| {
+    let builder = tauri::Builder::default();
+    #[cfg(not(feature = "flatpak-portal"))]
+    let builder = builder.plugin(tauri_plugin_autostart::Builder::new().build());
+    builder.setup(|app| {
             // Explicitly brand History, Settings, About and the main window.
             install_window_icons(app);
             let handle = app.handle().clone();
@@ -1334,6 +1385,8 @@ fn main() {
                 ready: AtomicBool::new(false),
                 pending: AtomicBool::new(pending_initial_sync),
                 refresh_lock: tokio::sync::Mutex::new(()),
+                #[cfg(feature = "flatpak-portal")]
+                settings_lock: tokio::sync::Mutex::new(()),
                 config_revision: AtomicU64::new(0),
                 poll_refresh,
                 storage_warning,
@@ -1501,6 +1554,8 @@ mod security_tests {
             ready: AtomicBool::new(true),
             pending: AtomicBool::new(false),
             refresh_lock: tokio::sync::Mutex::new(()),
+            #[cfg(feature = "flatpak-portal")]
+            settings_lock: tokio::sync::Mutex::new(()),
             config_revision: AtomicU64::new(0),
             poll_refresh,
             storage_warning: false,

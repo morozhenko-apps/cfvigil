@@ -25,3 +25,18 @@ test("autostart-only saves never trigger Cloudflare refreshes", () => {
   assert.match(main, /None => CredentialAction::None/);
   assert.match(main, /update_autostart\(&app, autostart\)/);
 });
+
+test("Flatpak login startup uses explicit portal actions without changing ordinary controls", () => {
+  assert.match(html, /id="portal-autostart-row" hidden/);
+  assert.match(html, /id="portal-autostart" aria-describedby="autostart-hint" disabled/);
+  assert.match(html, /option value="" data-i18n="settings.autostartPortalUnchanged"/);
+  assert.match(html, /option value="enable" data-i18n="settings.autostartPortalEnable"/);
+  assert.match(html, /option value="disable" data-i18n="settings.autostartPortalDisable"/);
+  assert.match(ui, /if \(status === "portal"\) \{\s*portalMode = true;\s*nativeAutostartRow\.hidden = true;\s*portalAutostartRow\.hidden = false;/);
+  assert.match(main, /#\[cfg\(not\(feature = "flatpak-portal"\)\)\]\s*#\[tauri::command\]\s*fn get_autostart\(app: AppHandle\) -> Result<bool, String>/);
+  assert.match(main, /#\[cfg\(feature = "flatpak-portal"\)\]\s*#\[tauri::command\]\s*fn get_autostart\(\) -> &'static str \{ "portal" \}/);
+  assert.match(main, /drop\(_refresh_guard\);\s*if let Some\(enabled\) = autostart \{\s*match flatpak_background::request\(enabled\)\.await/);
+  assert.match(ui, /portalMode && submittedAutostart !== null\) \{\s*portalRequestAccepted = true;\s*portalAutostart\.value = ""/);
+  assert.match(ui, /portalRequestAccepted = false;\s*portalAutostart\.value = ""/);
+  assert.doesNotMatch(caps, /autostart:allow-(enable|disable|is-enabled)/);
+});

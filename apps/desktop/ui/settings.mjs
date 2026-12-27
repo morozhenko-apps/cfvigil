@@ -40,12 +40,22 @@ function setSaving(busy) {
   disconnect.disabled = busy || !settingsReady || !storedSettings?.account_id;
   document.getElementById("cancel").disabled = busy;
   document.getElementById("close-settings").disabled = busy;
+  if (portalMode) portalAutostart.disabled = busy;
 }
 const form = document.getElementById("form");
 const autostart = document.getElementById("autostart");
 const autostartHint = document.getElementById("autostart-hint");
+const nativeAutostartRow = document.getElementById("native-autostart-row");
+const portalAutostartRow = document.getElementById("portal-autostart-row");
+const portalAutostart = document.getElementById("portal-autostart");
 const language = document.getElementById("language");
 let autostartLoaded = false;
+let portalMode = false;
+let portalRequestAccepted = false;
+function renderPortalAutostartHint() {
+  if (portalMode) autostartHint.textContent = portalRequestAccepted
+    ? t("settings.autostartPortalAccepted") : t("settings.autostartPortalUnknown");
+}
 let confirmedLanguage = "en";
 let fitFrame = null;
 let lastRequestedHeight = null;
@@ -61,6 +71,7 @@ await initializeLanguage({invoke,listen: (event, callback) => window.__TAURI__.e
     confirmedLanguage = currentLocale;
     language.value = currentLocale;
     showTokenPresence(tokenPresent);
+    renderPortalAutostartHint();
     scheduleFit();
   }});
 // Select changes are drafts. Only form Submit commits native settings and locale.
@@ -75,6 +86,10 @@ function restoreDraft() {
   token.value = "";
   showTokenPresence(tokenPresent);
   if (storedAutostart !== null) autostart.checked = storedAutostart;
+  if (portalMode) {
+    portalAutostart.value = "";
+    renderPortalAutostartHint();
+  }
   language.value = confirmedLanguage;
   message.textContent = "";
 }
@@ -135,18 +150,22 @@ form.addEventListener("submit", async event => {
   const replacement = token.value.trim();
   const nextLanguage = language.value;
   let saved = false;
+  let submittedAutostart = null;
   try {
     const {changed, args} = planSettingsApply({
       config: storedSettings,
       language: confirmedLanguage,
-      autostart: autostartLoaded ? storedAutostart : null
+      autostart: autostartLoaded ? storedAutostart : null,
+      autostartMode: portalMode ? "portal" : "native"
     }, {
       accountId: nextAccount,
       token: replacement,
       refreshSeconds: nextRefresh,
       autostart: autostart.checked,
+      portalAutostart: portalMode ? portalAutostart.value : "",
       language: nextLanguage
     });
+    submittedAutostart = args.autostart;
     if (changed) await invoke("save_settings", args);
     storedSettings = {account_id: nextAccount, refresh_seconds: nextRefresh};
     token.value = "";
@@ -164,6 +183,11 @@ form.addEventListener("submit", async event => {
       // Query only after an actual replacement, not for locale-only Apply.
       void refreshTokenStatus();
     }
+    if (portalMode && submittedAutostart !== null) {
+      portalRequestAccepted = true;
+      portalAutostart.value = "";
+      renderPortalAutostartHint();
+    }
     if (autostartLoaded && args.autostart !== null) {
       storedAutostart = args.autostart;
       autostartHint.textContent = storedAutostart
@@ -175,6 +199,12 @@ form.addEventListener("submit", async event => {
     // A failed login can have durably disconnected the previous account.
     // Read back native state so Cancel cannot resurrect a stale draft.
     await recoverConnectionState();
+    if (portalMode && submittedAutostart !== null) {
+      // A refused/unknown result cannot be silently retried by a later Apply.
+      portalRequestAccepted = false;
+      portalAutostart.value = "";
+      renderPortalAutostartHint();
+    }
     message.textContent = diagnosticText(String(error));
   } finally {
     setSaving(false);
@@ -271,13 +301,24 @@ async function loadStoredSettings() {
 await loadStoredSettings();
 
 try {
-  autostart.checked = await invoke("get_autostart");
-  autostartLoaded = true;
-  storedAutostart = autostart.checked;
-  autostart.disabled = false;
-  autostartHint.textContent = autostart.checked
-    ? t("settings.autostartDetectedOn")
-    : t("settings.autostartDetectedOff");
+  const status = await invoke("get_autostart");
+  if (status === "portal") {
+    portalMode = true;
+    nativeAutostartRow.hidden = true;
+    portalAutostartRow.hidden = false;
+    portalAutostart.value = "";
+    portalAutostart.disabled = false;
+    renderPortalAutostartHint();
+  } else {
+    if (typeof status !== "boolean") throw Error("Invalid startup state");
+    autostart.checked = status;
+    autostartLoaded = true;
+    storedAutostart = status;
+    autostart.disabled = false;
+    autostartHint.textContent = status
+      ? t("settings.autostartDetectedOn")
+      : t("settings.autostartDetectedOff");
+  }
 } catch {
   // Never interpret a failed OS check as false and disable an existing entry.
   autostart.disabled = true;

@@ -9,6 +9,7 @@ build = "build.rs"
 
 [features]
 snap-portal = ["dep:libsecret"]
+flatpak-portal = ["dep:libsecret", "dep:zbus", "dep:futures-util"]
 
 [build-dependencies]
 tauri-build = { version = "2", features = [] }
@@ -29,6 +30,8 @@ tauri-plugin-autostart = "2"
 [target.'cfg(target_os = "linux")'.dependencies]
 gtk = "0.18"
 libsecret = { version = "=0.4.0", optional = true, features = ["v0_20"] }
+zbus = { version = "=5.19.0", optional = true, default-features = false, features = ["async-io"] }
+futures-util = { version = "=0.3.34", optional = true, default-features = false }
 gtk-layer-shell = { version = "=0.8.2", features = ["v0_6"] }
 ksni = { version = "=0.3.6", default-features = false, features = ["async-io", "blocking"] }
 image = { version = "0.25", default-features = false, features = ["png"] }

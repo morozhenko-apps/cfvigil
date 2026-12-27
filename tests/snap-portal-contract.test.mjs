@@ -16,7 +16,7 @@ test("Snap credential adapter is opt-in and checked separately from native deliv
   assert.match(cargo, /snap-portal = \["dep:libsecret"\]/);
   assert.match(cargo, /libsecret = \{[^}]*optional = true/);
   assert.doesNotMatch(cargo, /default\s*=\s*\[[^\]]*snap-portal/);
-  assert.match(main, /#\[cfg\(not\(feature = "snap-portal"\)\)\]\s*fn token_entry/);
+  assert.match(main, /#\[cfg\(not\(any\(feature = "snap-portal", feature = "flatpak-portal"\)\)\)\]\s*fn token_entry/);
   assert.match(main, /#\[cfg\(all\(feature = "snap-portal", target_os = "linux"\)\)\]\s*mod snap_portal/);
   assert.match(checks, /cargo test --locked -p cfvigil --features snap-portal snap_portal::tests/);
   for (const path of [".github/workflows/package-candidate.yml", ".github/workflows/windows-candidate.yml"]) {

@@ -26,7 +26,12 @@
       <option value="600" data-i18n="settings.tenMinutes"></option>
     </select></label>
     <label><span data-i18n="settings.language"></span><select id="language" disabled></select></label>
-    <label class="toggle"><input id="autostart" type="checkbox" disabled><span data-i18n="settings.autostart"></span></label>
+    <label id="native-autostart-row" class="toggle"><input id="autostart" type="checkbox" disabled><span data-i18n="settings.autostart"></span></label>
+    <label id="portal-autostart-row" hidden><span data-i18n="settings.autostart"></span><select id="portal-autostart" aria-describedby="autostart-hint" disabled>
+      <option value="" data-i18n="settings.autostartPortalUnchanged"></option>
+      <option value="enable" data-i18n="settings.autostartPortalEnable"></option>
+      <option value="disable" data-i18n="settings.autostartPortalDisable"></option>
+    </select></label>
     <p id="autostart-hint" class="hint" data-i18n="settings.checkingAutostart"></p>
     <p class="hint" data-i18n="settings.tokenHelp"></p>
     <div id="message" role="status" aria-live="polite"><span id="save-spinner" class="save-spinner" hidden aria-hidden="true"></span><span id="message-text"></span></div>

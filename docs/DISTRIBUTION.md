@@ -123,6 +123,91 @@ explicit disconnect; purge removed the app-owned data. This qualifies only
 the tested unsigned packages, not subsequent source revisions, signed Store
 installation or live provider monitoring.
 
+## Confined Flatpak client capability
+
+The optional Linux-only `flatpak-portal` build feature targets the existing
+reverse-DNS application identity. It is mutually exclusive with `snap-portal`
+and absent from the normal native builds. Verify the application identity from
+the sandbox-provided `/.flatpak-info` and its private XDG data, configuration
+and cache paths before starting the confined client. Select libsecret's
+per-application encrypted file backend before initializing the app and reject
+host-service selection and test overrides. Reuse verified credential writes
+and erasure; keep the Flatpak, Snap and native storage identities distinct.
+Missing, locked or refused credentials fail closed; no automatic migration or
+fallback to the native vault. The standard desktop and Snap paths retain their
+existing credential and login-start behavior.
+
+The Flatpak package requests login startup through the XDG Background portal
+only when the user explicitly selects a change in Settings. The portal does
+not expose a current registration getter. Leave unchanged is the default,
+not an assumed off state. The request uses the installed desktop entry,
+requires a matched, typed response from the exact portal request, and only
+confirms the requested immediate outcome. Denial, cancellation, timeout or
+malformed replies do not imply success. The last accepted request is not a
+persistent or current-state guarantee; external permission changes remain
+unknown. Native and Snap retain the existing registration readback and
+checkbox. Account changes remain serialized independently of a Flatpak
+permission prompt; monitoring should not wait on that prompt.
+
+The Flatpak build uses the existing StatusNotifier library's confined mode
+without acquiring a generated well-known bus name. Its registered unique bus
+connection identifies the tray; the watcher must actually accept the item and
+its menu/activation callbacks. No broad session bus or cross-application name
+ownership is required. Native and Snap retain their existing registration.
+An absent or incompatible watcher remains a runtime acceptance blocker, not
+proof of successful startup.
+
+Verify both confined build features independently and the ordinary native
+build, including exact package identity, credential errors and replacement,
+explicit startup actions, unchanged drafts, request correlation and response
+classification. Actual installed Flatpak acceptance requires a disposable
+desktop: no native data or credential access, an available Secret portal and
+explicit refusal/unavailable cases, persisted encrypted credential operations
+across restart, real Wayland/X11 interaction, granted/denied/absent Background
+portal behavior, actual login startup and opt-out, package refresh/removal.
+Source gates do not establish this runtime acceptance. No Flathub manifest,
+submission, publication or new supported delivery channel is part of this
+client feature. Revert the isolated capability independently of native
+and Snap distribution.
+
+### Local installed acceptance (2026-12-27)
+
+Source `57cc62e39787478e3e90ab5110c309c03dbf71c4` passed a locked,
+offline release build in GNOME SDK 51 (x86_64, Rust 1.100.1), with
+GTK Layer Shell 0.8.2 built from its upstream source. The installed binary
+SHA-256 was
+`8f25d2159593780bc42331dacb1d446fb9bf111efedc9201a603fa6d13b4bed9`.
+A disposable Ubuntu 24.04.5 GNOME Wayland session accepted the confined
+unique-name tray registration, activation and Settings menu. Runtime
+library resolution, package identity and private XDG paths passed;
+the native configuration and Secret Service were inaccessible from the
+sandbox, and independent synthetic native sentinels remained unchanged.
+
+The actual Secret portal stored and replaced synthetic credentials in an
+owner-only encrypted file, with masked readback across restart and login.
+Canceling the locked keyring prompt, and separately disabling the Secret
+portal in the disposable desktop, produced unavailable status without
+modifying the encrypted file. Restoring the portal and unlocking recovered
+the stored credential. Explicit disconnect cleared the account. The
+Background portal left startup untouched on an ordinary Apply, registered
+the canonical desktop launch on explicit opt-in, launched one client and
+tray on the next login, and removed registration on opt-out; a second
+login confirmed no automatic launch. An explicit denied request reported
+not approved, and an absent portal reported unverified; neither created
+a startup entry. GNOME also terminated the tray-only client when the
+foreground Settings window closed under denied background permission,
+as required by desktop policy; do not bypass that policy.
+
+Local OSTree replacement from
+`e435e6ff123099eaa3c5d7fd5cc6cec5affc0560dfe94ecc24fe08b5fb5e14da`
+to `5af59cf913bcae5f661ddb8b859cf5a12a62423b35ddb59b1d95ac764f4a9f24`
+retained the same binary and private credential state. Uninstall with
+data deletion removed the local app and private state; the fixture's
+portal permission and synthetic portal-master item were explicitly
+cleared and native sentinels were verified unchanged. This establishes
+the local Wayland case only. X11 Flatpak, actual Cloudflare credentials or
+provider calls, Store packaging and Flathub acceptance remain unverified.
+
 ## Protected Snap release preparation
 
 The reviewed `release/snap.json` selects Snap for the authorized 1.1.1
