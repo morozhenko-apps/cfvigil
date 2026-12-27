@@ -22,12 +22,32 @@ test("Snap credential adapter is opt-in and checked separately from native deliv
   for (const path of [".github/workflows/package-candidate.yml", ".github/workflows/windows-candidate.yml"]) {
     assert.doesNotMatch(read(path), /snap-portal/);
   }
-  const release = read(".github/workflows/protected-release.yml");
+  const release = read(".github/workflows/protected-release.yml").replace(/\r\n/g, "\n");
+  assertSnapWorkflow(release);
+  assertSnapWorkflow(release.replace(/\n/g, "\r\n"));
+});
+
+function assertSnapWorkflow(workflow) {
+  const release = workflow.replace(/\r\n/g, "\n");
   const snapStart = release.indexOf("\n  snap:\n");
   const gateStart = release.indexOf("\n  build-gate:\n", snapStart);
   assert.ok(snapStart > 0 && gateStart > snapStart);
   assert.doesNotMatch(release.slice(0, snapStart) + release.slice(gateStart), /snap-portal/);
   assert.match(release.slice(snapStart, gateStart), /cargo build --release --locked -p cfvigil --features snap-portal/);
+}
+
+test("Snap workflow boundary check rejects missing or reordered jobs in LF and CRLF", () => {
+  const release = read(".github/workflows/protected-release.yml").replace(/\r\n/g, "\n");
+  const malformed = [
+    release.replace("\n  snap:\n", "\n  missing-snap:\n"),
+    release.replace("\n  build-gate:\n", "\n  missing-build-gate:\n"),
+    release.replace(/\n  (snap|build-gate):\n/g, (_, name) =>
+      `\n  ${name === "snap" ? "build-gate" : "snap"}:\n`),
+  ];
+  for (const fixture of malformed) {
+    assert.throws(() => assertSnapWorkflow(fixture), { code: "ERR_ASSERTION" });
+    assert.throws(() => assertSnapWorkflow(fixture.replace(/\n/g, "\r\n")), { code: "ERR_ASSERTION" });
+  }
 });
 
 test("Snap launcher isolates credentials and preserves explicit arguments", { skip: process.platform === "win32" }, () => {
