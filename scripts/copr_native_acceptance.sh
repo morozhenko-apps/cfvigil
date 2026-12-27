@@ -1,7 +1,7 @@
 #!/usr/bin/env bash
 # Read-only native COPR repository acceptance, in a disposable Fedora 45 container.
 set -Eeuo pipefail
-FEDORA='quay.io/fedora/fedora@sha256:4de6843a213aa8533d273f1de00ab7e71bec7d33c6481b810d63fc07efd3ca83'
+FEDORA='quay.io/fedora/fedora@sha256:a902c83c2c6880bc8db135c12e27e16e201ece0a80e56dcf62f8803ae8540552'
 refuse() { printf 'COPR acceptance refused: %s\n' "$1" >&2; exit 1; }
 valid_identity() {
   [[ "$1" =~ ^(0|[1-9][0-9]*)\.(0|[1-9][0-9]*)\.(0|[1-9][0-9]*)$ && ${#1} -le 32 &&
