@@ -1,1 +1,1 @@
-Validate the unpublished 1.1.1 Windows NSIS package on the final release candidate source. No publication.
+Revalidate the unpublished 1.1.1 Windows NSIS package after the cross-platform contract test correction. No publication.
