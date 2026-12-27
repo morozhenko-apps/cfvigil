@@ -164,10 +164,19 @@ closed. A missing matching revision after a possible or unverified submission
 never authorizes another upload. A proven absence and no previous submission
 is only a first-submission candidate for separate owner review. Existing
 matching pending, rejected or not-on-Edge revisions are distinct read-only
-outcomes; none triggers a retry or promotion. This classifier has no credential
-loader, provider client, mutation command or workflow entrypoint. A future
-protected writer must prove completeness and previous-attempt history and
-recheck provider state immediately before its separately approved action.
+outcomes; none triggers a retry or promotion. Keep the classifier independent
+of the provider client. A separate main-only protected Edge workflow admits a
+completed tag release, verifies a short-lived package- and Edge-scoped Store
+credential, and reads all revision history and the current channel map before
+and immediately before submission. A fresh explicitly attested first attempt
+requires no previous writer run for the release; any ambiguous previous attempt
+is read-only. Serialize the workflow without cancellation, disable transport
+retries, and permit a single exact-package upload to latest/edge only. An
+uncertain upload is reconciled, never retried. Verify the resulting signed
+pair and signature-enforced installation independently using the read-only
+admission workflow. Credentials, provider identities and raw responses are
+not release artifacts. The writer does not activate the Snap release selector,
+stable publication or direct R2 delivery.
 An expired frozen release input remains a blocker; reconcile the provider
 instead of regenerating accepted bytes. Edge pair verification alone is not
 a signed native installation result and must not promote stable. The signed-pair R2 writer requires the exact trusted Store revision,

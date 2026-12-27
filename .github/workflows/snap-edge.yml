@@ -1,0 +1,105 @@
+name: Protected CFVigil Edge
+run-name: ${{ inputs.mode == 'submit' && format('CFVigil Edge first submission {0}', inputs.release_run_id) || 'CFVigil Edge read-only preflight' }}
+on:
+  workflow_dispatch:
+    inputs:
+      mode:
+        type: choice
+        options: [preflight, submit]
+        default: preflight
+        description: Read-only Store preflight or first verified submission
+      release_run_id:
+        type: string
+        required: false
+        description: Completed protected release run ID for submission
+      confirm_first_submission:
+        type: boolean
+        default: false
+        description: Confirm no previous submission attempt including outside CI
+permissions:
+  contents: read
+  actions: read
+concurrency:
+  group: cfvigil-protected-snap-edge
+  cancel-in-progress: false
+jobs:
+  edge:
+    if: github.ref == 'refs/heads/main' && github.run_attempt == 1
+    environment: cfvigil-snap-edge
+    runs-on: ubuntu-24.04
+    timeout-minutes: 30
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
+        with:
+          persist-credentials: false
+      - name: Validate requested scope and prepare pinned reader
+        env:
+          MODE: ${{ inputs.mode }}
+          RELEASE_RUN_ID: ${{ inputs.release_run_id }}
+          CONFIRM_FIRST_SUBMISSION: ${{ inputs.confirm_first_submission }}
+        run: |
+          set -Eeuo pipefail
+          case "$MODE" in
+            preflight) [[ -z "$RELEASE_RUN_ID" && "$CONFIRM_FIRST_SUBMISSION" == false ]] ;;
+            submit) [[ "$RELEASE_RUN_ID" =~ ^[1-9][0-9]{0,19}$ && "$CONFIRM_FIRST_SUBMISSION" == true ]] ;;
+            *) exit 2 ;;
+          esac
+          python3 -m venv "$RUNNER_TEMP/edge-reader"
+          "$RUNNER_TEMP/edge-reader/bin/python" -m pip install --only-binary=:all: --require-hashes -r scripts/requirements-snap-edge.txt
+      - name: Select completed protected release
+        if: inputs.mode == 'submit'
+        id: select
+        env:
+          GH_TOKEN: ${{ github.token }}
+          RELEASE_RUN_ID: ${{ inputs.release_run_id }}
+        run: |
+          set -Eeuo pipefail
+          RESULT=$(python3 scripts/snap_release_admission.py --run-id "$RELEASE_RUN_ID")
+          SNAP_ID=$(jq -er '."cfvigil-release-snap"' <<< "$RESULT")
+          MANIFEST_ID=$(jq -er '."cfvigil-release-manifest"' <<< "$RESULT")
+          [[ "$SNAP_ID" =~ ^[1-9][0-9]*$ && "$MANIFEST_ID" =~ ^[1-9][0-9]*$ ]]
+          printf 'snap_id=%s\nmanifest_id=%s\n' "$SNAP_ID" "$MANIFEST_ID" >> "$GITHUB_OUTPUT"
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333
+        if: inputs.mode == 'submit'
+        with:
+          github-token: ${{ github.token }}
+          run-id: ${{ inputs.release_run_id }}
+          artifact-ids: ${{ steps.select.outputs.snap_id }}
+          path: ${{ runner.temp }}/admitted-snap
+          merge-multiple: true
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333
+        if: inputs.mode == 'submit'
+        with:
+          github-token: ${{ github.token }}
+          run-id: ${{ inputs.release_run_id }}
+          artifact-ids: ${{ steps.select.outputs.manifest_id }}
+          path: ${{ runner.temp }}/admitted-manifest
+          merge-multiple: true
+      - name: Verify the exact stable-grade input before any Store mutation
+        if: inputs.mode == 'submit'
+        env:
+          GH_TOKEN: ${{ github.token }}
+          RELEASE_RUN_ID: ${{ inputs.release_run_id }}
+        run: |
+          set -Eeuo pipefail
+          python3 scripts/snap_release_admission.py --run-id "$RELEASE_RUN_ID" \
+            --folder "$RUNNER_TEMP/admitted-snap" --manifest "$RUNNER_TEMP/admitted-manifest/manifest.json"
+          sudo snap install snapcraft --classic --channel=9.x/stable
+      - name: Read-only credential and complete revision preflight
+        if: inputs.mode == 'preflight'
+        env:
+          SNAPCRAFT_STORE_CREDENTIALS: ${{ secrets.SNAPCRAFT_STORE_CREDENTIALS }}
+        run: |
+          set -Eeuo pipefail
+          "$RUNNER_TEMP/edge-reader/bin/python" scripts/snap_edge_writer.py --preflight
+      - name: Reconcile and submit once to Edge
+        if: inputs.mode == 'submit'
+        env:
+          GH_TOKEN: ${{ github.token }}
+          SNAPCRAFT_STORE_CREDENTIALS: ${{ secrets.SNAPCRAFT_STORE_CREDENTIALS }}
+          RELEASE_RUN_ID: ${{ inputs.release_run_id }}
+          CONFIRM_FIRST_SUBMISSION: ${{ inputs.confirm_first_submission }}
+        run: |
+          set -Eeuo pipefail
+          "$RUNNER_TEMP/edge-reader/bin/python" scripts/snap_edge_writer.py --run-id "$RELEASE_RUN_ID" \
+            --folder "$RUNNER_TEMP/admitted-snap" --manifest "$RUNNER_TEMP/admitted-manifest/manifest.json"
