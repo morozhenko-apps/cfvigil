@@ -2,7 +2,6 @@
 # Disposable native package-manager test. Never install on the build host.
 set -Eeuo pipefail
 
-FEDORA='quay.io/fedora/fedora@sha256:a902c83c2c6880bc8db135c12e27e16e201ece0a80e56dcf62f8803ae8540552'
 TUMBLEWEED='registry.opensuse.org/opensuse/tumbleweed@sha256:9cef4b7221f2858a39e1196ed1569870205c29822bd8fc75b7ef41128b399fb4'
 
 refuse() { printf 'RPM acceptance refused: %s\n' "$1" >&2; exit 1; }
@@ -126,13 +125,34 @@ verify_bytes "$sha" "$file" || refuse 'candidate hash mismatch'
 script=$(realpath "$0")
 [[ ${GITHUB_RUN_ID:-} =~ ^[0-9]+$ && ${GITHUB_RUN_ATTEMPT:-} =~ ^[0-9]+$ ]] || refuse 'missing run identity'
 status=0
+fedora_helper="$(dirname "$script")/fedora_release_image.sh"
+fedora_prepared=false
+cleanup_fedora() {
+  if [[ "$fedora_prepared" == true ]]; then
+    bash "$fedora_helper" cleanup rpm
+    fedora_prepared=false
+  fi
+}
+trap cleanup_fedora EXIT
 for distro in fedora tumbleweed; do
-  case "$distro" in fedora) image=$FEDORA ;; tumbleweed) image=$TUMBLEWEED ;; esac
+  pull_args=()
+  case "$distro" in
+    fedora)
+      if ! image=$(bash "$fedora_helper" prepare rpm); then
+        printf 'FAIL fedora: signed release image admission did not pass\n' >&2
+        status=1
+        continue
+      fi
+      fedora_prepared=true
+      pull_args=(--pull=never)
+      ;;
+    tumbleweed) image=$TUMBLEWEED ;;
+  esac
   printf '\nChecking %s on %s\n' "$package" "$image"
   owner="$GITHUB_RUN_ID-$GITHUB_RUN_ATTEMPT"
   container="rpm-acceptance-$package-$distro-$owner"
   # No host directories, socket or credentials are mounted; only two files.
-  if ! timeout --signal=TERM --kill-after=30s 20m docker run --rm --platform linux/amd64 --name "$container" \
+  if ! timeout --signal=TERM --kill-after=30s 20m docker run --rm --platform linux/amd64 "${pull_args[@]}" --name "$container" \
       --security-opt=no-new-privileges --label "org.rpm-acceptance.owner=$owner" \
       --mount "type=bind,source=$file,target=/candidate.rpm,readonly" \
       --mount "type=bind,source=$script,target=/acceptance.sh,readonly" \
@@ -146,5 +166,7 @@ for distro in fedora tumbleweed; do
       docker container rm -f "$container" >/dev/null || refuse 'container cleanup failed'
     fi
   fi
+  if [[ "$distro" == fedora ]]; then cleanup_fedora; fi
 done
+trap - EXIT
 exit "$status"
