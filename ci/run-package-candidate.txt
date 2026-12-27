@@ -1,1 +1,1 @@
-Fedora 45 RPM acceptance image refresh for 1.1.0
+Validate the complete unpublished 1.1.1 Linux package set on the final release candidate source, including current AppStream metadata and native transaction gates. No publication.
