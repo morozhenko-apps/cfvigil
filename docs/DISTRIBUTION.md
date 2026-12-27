@@ -171,7 +171,15 @@ outcomes; none triggers a retry or promotion. Keep the classifier independent
 of the provider client. A separate main-only protected Edge workflow admits a
 completed tag release, verifies a short-lived package- and Edge-scoped Store
 credential, and reads all revision history and the current channel map before
-and immediately before submission. A fresh explicitly attested first attempt
+and immediately before submission. Accept only a complete UTC expiry timestamp
+from authenticated Store whoami (including the API's timezone-less UTC form)
+that is still valid and no more than seven days ahead; malformed, unknown,
+non-UTC or expired timestamps fail closed. Read the unfiltered history endpoint
+with its documented default maximum of 500 revisions; a successful shorter
+page is exhausted, and a full page, error or malformed/inconsistent history
+blocks admission. Do not query a nonexistent second page or assume missing
+history is empty. Preflight diagnostics expose only fixed categories, never
+raw provider errors, identities or credential contents. A fresh explicitly attested first attempt
 requires no previous writer run for the release; any ambiguous previous attempt
 is read-only. Serialize the workflow without cancellation, disable transport
 retries, and permit a single exact-package upload to latest/edge only. An
