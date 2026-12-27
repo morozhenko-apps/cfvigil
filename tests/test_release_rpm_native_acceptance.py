@@ -58,7 +58,11 @@ class NativeRpmAcceptanceContract(unittest.TestCase):
 
     def test_pinned_images_and_scope(self):
         source = SCRIPT.read_text()
-        self.assertRegex(source, r"quay\.io/fedora/fedora@sha256:[0-9a-f]{64}")
+        self.assertIn('fedora_release_image.sh', source)
+        self.assertIn('prepare rpm', source)
+        self.assertIn('cleanup rpm', source)
+        self.assertIn('--pull=never', source)
+        self.assertNotIn('quay.io/fedora/fedora', source)
         self.assertRegex(source, r"registry\.opensuse\.org/opensuse/tumbleweed@sha256:[0-9a-f]{64}")
         self.assertIn("--security-opt=no-new-privileges", source)
         self.assertEqual(source.count("target=/candidate.rpm,readonly"), 1)

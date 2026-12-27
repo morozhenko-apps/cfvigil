@@ -1,1 +1,1 @@
-Validate the complete unpublished 1.1.1 Linux package set on the final release candidate source, including current AppStream metadata and native transaction gates. No publication.
+Revalidate the unpublished 1.1.1 Linux packages using the signed Fedora release archive. No publication.
