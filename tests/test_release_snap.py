@@ -53,7 +53,7 @@ class ProtectedSnapTransport(unittest.TestCase):
         link = self.root / "link.json"
         link.symlink_to(path)
         with self.assertRaises(ValueError): release.selected(link)
-        self.assertFalse(release.selected())
+        self.assertTrue(release.selected())
 
     def test_given_sealed_artifact_when_snapshot_then_exact_bytes_and_id(self):
         files = release.snapshot(self.folder, VERSION, COMMIT)

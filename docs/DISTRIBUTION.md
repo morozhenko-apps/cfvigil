@@ -125,8 +125,11 @@ installation or live provider monitoring.
 
 ## Protected Snap release preparation
 
-Keep the Snap build selection disabled in the reviewed `release/snap.json`
-until the owner separately approves activation. When selected, the tag-only
+The reviewed `release/snap.json` selects Snap for the authorized 1.1.1
+release. Selection does not publish or deliver anything by itself. Before
+creating the release tag on the exact reviewed main revision, require the
+protected read-only Edge credential and inventory preflight to succeed.
+When selected, the tag-only
 protected release builds a distinct locked `snap-portal` variant with stable
 grade and strict confinement, using the same staged assets and metadata
 checks as the development pilot. The aggregate gate must verify the exact
