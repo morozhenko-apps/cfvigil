@@ -12,6 +12,14 @@ Release files are grouped by **platform only**. Linux's flat APT index and signe
 
 Ship one upstream `com.morozhenko.cfvigil.metainfo.xml` for native software-center discovery with the next DEB/AppImage candidate. Preserve the existing application identity, `CFVigil.desktop`, executable and truthful tray-led read-only functionality. A release version bump must update the corresponding AppStream release entry. Keep the latest AppStream entry, Cargo lock, bundle version and release notes aligned; fixtures that read current metadata must use the current candidate version, not a historic version. Validate the component offline, compare actual bundle bytes without executing the AppImage, and propagate the exact metadata and mode to the derived TAR.GZ/RPM and eligible downstream recipes. Existing published bytes and legacy archive verification remain unchanged; no Flathub manifest, store submission, new supported platform, or Snap runtime acceptance is implied.
 
+Reference the approved English deployment-history and incident-filter captures
+through their direct, immutable original-capture PNG URLs in the upstream
+AppStream component. The deployment history is the default screenshot. Keep the
+capture versions and dimensions truthful, review any replacements against
+actual UI changes, and preserve the screenshot block through the generic
+export. This enriches future reviewed native packages and does not change or
+republish an existing release or establish confined runtime acceptance.
+
 A separate opt-in generic desktop metadata export is available via
 `python3 scripts/export_desktop_metadata.py --output <new-staging-directory>`.
 It derives the reverse-DNS desktop filename, icon names and AppStream launchable
