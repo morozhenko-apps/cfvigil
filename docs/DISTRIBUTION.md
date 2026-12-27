@@ -104,8 +104,16 @@ Wayland pilot verified strict AppArmor confinement, native-home isolation,
 installed launcher, tray card and settings, protected credential store and
 readback after sign-in, actual confined autostart, same-version local revision
 replacement, explicit disconnect and purge. A desktop without an available
-login keyring failed closed. A different-version update, signed store delivery
-and live provider monitoring remain unverified.
+login keyring failed closed. The unsigned 1.1.0 to 1.1.1 developer-candidate
+upgrade (1.1.1 source revision `6748d219`) also passed in a disposable Ubuntu
+24.04.5 GNOME Wayland guest with enforced AppArmor: installed launcher and tray,
+protected credential persistence and readback, autostart of the upgraded
+revision after normal login, explicit disconnect, autostart opt-out and purge
+preserving the native settings and credential-store sentinel. With networking
+disabled, unavailable provider data stayed unknown. This qualifies only the
+tested unsigned packages; subsequent source revisions, absent-keyring behavior
+in 1.1.1, signed Store installation and live provider monitoring remain
+unverified.
 
 ## Protected Snap release preparation
 
