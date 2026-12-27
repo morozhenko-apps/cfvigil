@@ -99,3 +99,5 @@ input:not([type="checkbox"]), textarea, [contenteditable="true"] {
 button:disabled{cursor:not-allowed;opacity:.65}
 form[aria-busy="true"] button:disabled{cursor:progress}
 #token-status{display:block;min-height:1em}
+
+#native-autostart-row[hidden],#portal-autostart-row[hidden]{display:none}

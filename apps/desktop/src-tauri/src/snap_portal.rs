@@ -1,11 +1,13 @@
 //! Dedicated confined-build credential adapter. The ordinary desktop build
 //! never uses this backend. No fallback to a host vault or plaintext storage.
-use crate::native_messages as msg;
-use std::{collections::HashMap, ffi::OsString, path::Path};
+use crate::{
+    native_messages as msg,
+    portal_vault::{verified_erase, verified_store, PortalVault, Vault},
+};
+use std::{ffi::OsString, path::Path};
 
 const SNAP_NAME: &str = "cfvigil";
 const SCHEMA: &str = "com.morozhenko.cfvigil.SnapCredentials";
-const PURPOSE: &str = "cloudflare-api-token-v1";
 
 fn valid_portal_environment(get: impl Fn(&str) -> Option<OsString>) -> bool {
     if get("SNAP_NAME").as_deref() != Some(std::ffi::OsStr::new(SNAP_NAME))
@@ -26,98 +28,23 @@ fn valid_portal_environment(get: impl Fn(&str) -> Option<OsString>) -> bool {
         && Path::new(&data) == common.join(".local/share")
 }
 
-trait Vault {
-    fn lookup(&self) -> Result<Option<String>, ()>;
-    fn put(&self, secret: &str) -> Result<(), ()>;
-    fn clear(&self) -> Result<(), ()>;
-}
-
-struct PortalVault;
-
-impl PortalVault {
-    fn open() -> Result<Self, String> {
-        if !valid_portal_environment(|name| std::env::var_os(name)) {
-            return Err(msg::ERROR_CREDENTIAL_STORE.into());
-        }
-        Ok(Self)
+fn open() -> Result<PortalVault, String> {
+    if !valid_portal_environment(|name| std::env::var_os(name)) {
+        return Err(msg::ERROR_CREDENTIAL_STORE.into());
     }
-
-    fn schema() -> libsecret::Schema {
-        libsecret::Schema::new(
-            SCHEMA,
-            libsecret::SchemaFlags::NONE,
-            HashMap::from([("purpose", libsecret::SchemaAttributeType::String)]),
-        )
-    }
-
-    fn attributes() -> HashMap<&'static str, &'static str> {
-        HashMap::from([("purpose", PURPOSE)])
-    }
-}
-
-impl Vault for PortalVault {
-    fn lookup(&self) -> Result<Option<String>, ()> {
-        libsecret::password_lookup_sync(
-            Some(&Self::schema()),
-            Self::attributes(),
-            gtk::gio::Cancellable::NONE,
-        )
-        .map(|value| value.map(|secret| secret.to_string()))
-        .map_err(|_| ())
-    }
-
-    fn put(&self, secret: &str) -> Result<(), ()> {
-        libsecret::password_store_sync(
-            Some(&Self::schema()),
-            Self::attributes(),
-            Some(libsecret::COLLECTION_DEFAULT),
-            "CFVigil Cloudflare token",
-            secret,
-            gtk::gio::Cancellable::NONE,
-        )
-        .map_err(|_| ())
-    }
-
-    fn clear(&self) -> Result<(), ()> {
-        libsecret::password_clear_sync(
-            Some(&Self::schema()),
-            Self::attributes(),
-            gtk::gio::Cancellable::NONE,
-        )
-        .map_err(|_| ())
-    }
-}
-
-fn verified_store(vault: &impl Vault, secret: &str) -> Result<(), ()> {
-    vault.put(secret)?;
-    if vault.lookup()?.as_deref() == Some(secret) {
-        Ok(())
-    } else {
-        Err(())
-    }
-}
-
-fn verified_erase(vault: &impl Vault) -> Result<(), ()> {
-    vault.clear()?;
-    if vault.lookup()?.is_none() {
-        Ok(())
-    } else {
-        Err(())
-    }
+    Ok(PortalVault::new(SCHEMA))
 }
 
 pub fn read() -> Result<Option<String>, String> {
-    PortalVault::open()?
-        .lookup()
-        .map_err(|_| msg::ERROR_TOKEN_LOCKED.into())
+    open()?.lookup().map_err(|_| msg::ERROR_TOKEN_LOCKED.into())
 }
 
 pub fn store(secret: &str) -> Result<(), String> {
-    verified_store(&PortalVault::open()?, secret).map_err(|_| msg::ERROR_TOKEN_WRITE.into())
+    verified_store(&open()?, secret).map_err(|_| msg::ERROR_TOKEN_WRITE.into())
 }
 
 pub fn erase() -> Result<(), String> {
-    verified_erase(&PortalVault::open()?).map_err(|_| msg::ERROR_TOKEN_DELETE.into())
+    verified_erase(&open()?).map_err(|_| msg::ERROR_TOKEN_DELETE.into())
 }
 
 #[cfg(test)]

@@ -7,9 +7,13 @@ export function planSettingsApply(previous, draft) {
   const language = String(draft.language ?? "en");
   const oldLanguage = String(previous?.language ?? "en");
   const replacement = String(draft.token ?? "").trim();
-  const autostart = previous?.autostart === null ||
-    previous?.autostart === undefined ||
-    draft.autostart === previous.autostart ? null : Boolean(draft.autostart);
+  // Portal registration has no current-state getter. Only an explicit
+  // action can request a change; an untouched draft is never "off".
+  const autostart = previous?.autostartMode === "portal"
+    ? draft.portalAutostart === "enable" ? true
+      : draft.portalAutostart === "disable" ? false : null
+    : previous?.autostart === null || previous?.autostart === undefined ||
+      draft.autostart === previous.autostart ? null : Boolean(draft.autostart);
   const changed = accountId !== prev.account_id ||
     refreshSeconds !== prev.refresh_seconds ||
     language !== oldLanguage || replacement !== "" || autostart !== null;

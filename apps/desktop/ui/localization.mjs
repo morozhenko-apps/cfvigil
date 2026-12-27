@@ -209,6 +209,8 @@ const nativeDiagnostics = Object.freeze({
   "Cloudflare credentials unavailable": "diagnostic.credentials",
   "A new API token is required to connect an account": "settings.newTokenRequired",
   "Could not remove the previous token from the OS keychain": "settings.tokenDeleteFailed",
+  "Connection settings saved; the startup request was not approved.": "settings.autostartPortalNotApproved",
+  "Connection settings saved; the startup request could not be verified.": "settings.autostartPortalUnverified",
   "Some Cloudflare resources are unverified": "diagnostic.partial",
   "Cloudflare data is stale or unavailable": "diagnostic.stale",
   "Cloudflare data pending refresh": "diagnostic.pending",
