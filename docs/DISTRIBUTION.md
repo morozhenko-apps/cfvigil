@@ -149,6 +149,14 @@ unknown. Native and Snap retain the existing registration readback and
 checkbox. Account changes remain serialized independently of a Flatpak
 permission prompt; monitoring should not wait on that prompt.
 
+The Flatpak build uses the existing StatusNotifier library's confined mode
+without acquiring a generated well-known bus name. Its registered unique bus
+connection identifies the tray; the watcher must actually accept the item and
+its menu/activation callbacks. No broad session bus or cross-application name
+ownership is required. Native and Snap retain their existing registration.
+An absent or incompatible watcher remains a runtime acceptance blocker, not
+proof of successful startup.
+
 Verify both confined build features independently and the ordinary native
 build, including exact package identity, credential errors and replacement,
 explicit startup actions, unchanged drafts, request correlation and response
