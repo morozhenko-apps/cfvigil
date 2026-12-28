@@ -1,5 +1,9 @@
 name: COPR independent release delivery
+run-name: ${{ github.event_name == 'workflow_run' && format('COPR update {0}', github.event.workflow_run.id) || inputs.catch_up_update && format('COPR update {0}', inputs.release_run_id) || 'COPR independent release delivery' }}
 on:
+  workflow_run:
+    workflows: ['Protected CFVigil R2 release']
+    types: [completed]
   workflow_dispatch:
     inputs:
       release_run_id:
@@ -8,6 +12,11 @@ on:
         type: string
       submit_first:
         description: Submit the first prepared source RPM to the protected empty COPR project
+        required: false
+        type: boolean
+        default: false
+      catch_up_update:
+        description: Submit the separately approved already-published release update (not a retry)
         required: false
         type: boolean
         default: false
@@ -39,7 +48,7 @@ concurrency:
   cancel-in-progress: false
 jobs:
   prepare:
-    if: inputs.verify_build_id == ''
+    if: github.event_name == 'workflow_dispatch' && !inputs.catch_up_update && inputs.verify_build_id == ''
     name: Prepare verified source RPM (no provider submission)
     runs-on: ubuntu-24.04
     timeout-minutes: 20
@@ -109,7 +118,7 @@ jobs:
   submit-first:
     name: Submit first verified SRPM (not publication)
     needs: prepare
-    if: inputs.verify_build_id == '' && inputs.submit_first && github.ref == 'refs/heads/main' && github.run_attempt == 1 && vars.COPR_SUBMISSION_ENABLED == 'true'
+    if: github.event_name == 'workflow_dispatch' && !inputs.catch_up_update && inputs.verify_build_id == '' && inputs.submit_first && github.ref == 'refs/heads/main' && github.run_attempt == 1 && vars.COPR_SUBMISSION_ENABLED == 'true'
     environment: copr-release
     runs-on: ubuntu-24.04
     timeout-minutes: 10
@@ -167,7 +176,7 @@ jobs:
 
   verify-published:
     name: Verify published COPR source and signed native Fedora transaction
-    if: inputs.verify_build_id != ''
+    if: github.event_name == 'workflow_dispatch' && !inputs.catch_up_update && inputs.verify_build_id != ''
     runs-on: ubuntu-24.04
     timeout-minutes: 40
     steps:
@@ -200,3 +209,184 @@ jobs:
           RPM_SHA: ${{ inputs.verify_rpm_sha256 }}
           KEY_FINGERPRINT: ${{ inputs.verify_key_fingerprint }}
         run: bash scripts/copr_native_acceptance.sh "$VERSION" "$RPM_SHA" "$KEY_FINGERPRINT"
+
+  prepare-update:
+    name: Admit verified populated COPR release update (read-only)
+    if: >-
+      github.repository == 'morozhenko-apps/cfvigil' &&
+      github.ref == 'refs/heads/main' && vars.COPR_UPDATE_ENABLED == 'true' &&
+      ((github.event_name == 'workflow_run' &&
+        github.event.workflow_run.conclusion == 'success' &&
+        github.event.workflow_run.event == 'push' &&
+        github.event.workflow_run.head_repository.full_name == github.repository) ||
+       (github.event_name == 'workflow_dispatch' && inputs.catch_up_update &&
+        !inputs.submit_first && inputs.verify_build_id == '' &&
+        inputs.verify_srpm_sha256 == '' && inputs.verify_rpm_sha256 == '' &&
+        inputs.verify_key_fingerprint == ''))
+    runs-on: ubuntu-24.04
+    timeout-minutes: 20
+    outputs:
+      artifact_id: ${{ steps.transfer.outputs.artifact-id }}
+      srpm_sha256: ${{ steps.prepare.outputs.srpm_sha256 }}
+      version: ${{ steps.prepare.outputs.version }}
+      release_run_id: ${{ steps.prepare.outputs.release_run_id }}
+      catch_up: ${{ steps.prepare.outputs.catch_up }}
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # actions/checkout@v7.0.1
+        with:
+          ref: ${{ github.sha }}
+          persist-credentials: false
+      - name: Require exact trusted delivery and approved signing key
+        env:
+          GH_TOKEN: ${{ github.token }}
+          RELEASE_RUN_ID: ${{ github.event_name == 'workflow_run' && github.event.workflow_run.id || inputs.release_run_id }}
+          FINGERPRINT: ${{ vars.COPR_UPDATE_KEY_FINGERPRINT }}
+          CATCH_UP: ${{ github.event_name == 'workflow_dispatch' && 'true' || 'false' }}
+        run: |
+          set -Eeuo pipefail
+          [[ "$GITHUB_REF" == refs/heads/main && "$GITHUB_RUN_ATTEMPT" == 1 ]]
+          [[ "$RELEASE_RUN_ID" =~ ^[1-9][0-9]{0,19}$ && "$FINGERPRINT" =~ ^[A-F0-9]{40}$ ]]
+          args=()
+          [[ "$CATCH_UP" == false ]] || args+=(--catch-up)
+          python3 scripts/copr_update_provider.py admit --release-run-id "$RELEASE_RUN_ID" \
+            --main-sha "$GITHUB_SHA" --delivery-id "$GITHUB_RUN_ID" --attempt "$GITHUB_RUN_ATTEMPT" \
+            --fingerprint "$FINGERPRINT" "${args[@]}"
+      - name: Install native source RPM tools
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends rpm
+      - name: Prepare exact published SRPM (no provider credentials)
+        id: prepare
+        env:
+          GH_TOKEN: ${{ github.token }}
+          RELEASE_RUN_ID: ${{ github.event_name == 'workflow_run' && github.event.workflow_run.id || inputs.release_run_id }}
+          CATCH_UP: ${{ github.event_name == 'workflow_dispatch' && 'true' || 'false' }}
+        run: |
+          set -Eeuo pipefail
+          OUT="$RUNNER_TEMP/copr-update-prepared"
+          mkdir -m 700 "$OUT"
+          python3 scripts/copr_release_admission.py --product CFVigil \
+            --repository "$GITHUB_REPOSITORY" --run-id "$RELEASE_RUN_ID" \
+            --template packaging/rpm/cf-vigil.spec --output "$OUT"
+          SHA=$(jq -er '.srpm.sha256' "$OUT/copr-prepared.json")
+          VERSION=$(jq -er '.version' "$OUT/copr-prepared.json")
+          [[ "$SHA" =~ ^[a-f0-9]{64}$ && "$VERSION" =~ ^(0|[1-9][0-9]*)\.(0|[1-9][0-9]*)\.(0|[1-9][0-9]*)$ ]]
+          printf 'srpm_sha256=%s\nversion=%s\nrelease_run_id=%s\ncatch_up=%s\n' \
+            "$SHA" "$VERSION" "$RELEASE_RUN_ID" "$CATCH_UP" >> "$GITHUB_OUTPUT"
+      - name: Retain exact prepared source RPM
+        id: transfer
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # actions/upload-artifact@v7.0.2
+        with:
+          name: copr-update-prepared-not-submitted
+          path: |
+            ${{ runner.temp }}/copr-update-prepared/cf-vigil-*-1.copr.src.rpm
+            ${{ runner.temp }}/copr-update-prepared/cf-vigil-*-1.copr.src.rpm.sha256
+            ${{ runner.temp }}/copr-update-prepared/copr-prepared.json
+          if-no-files-found: error
+          retention-days: 1
+      - name: Clean exact preparation workspace
+        if: always()
+        run: |
+          set -Eeuo pipefail
+          OUT="$RUNNER_TEMP/copr-update-prepared"
+          if [[ -d "$OUT" && ! -L "$OUT" ]]; then
+            rm -f -- "$OUT"/cf-vigil-*-1.copr.src.rpm "$OUT"/cf-vigil-*-1.copr.src.rpm.sha256 "$OUT"/copr-prepared.json
+            rmdir "$OUT"
+          fi
+          test ! -e "$OUT" && test ! -L "$OUT"
+
+  submit-update:
+    name: Submit strictly newer COPR release once (not publication)
+    needs: prepare-update
+    if: github.ref == 'refs/heads/main' && vars.COPR_UPDATE_ENABLED == 'true'
+    environment: copr-release
+    runs-on: ubuntu-24.04
+    timeout-minutes: 10
+    outputs:
+      build_id: ${{ steps.submit.outputs.build_id }}
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # actions/checkout@v7.0.1
+        with:
+          ref: ${{ github.sha }}
+          persist-credentials: false
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # actions/download-artifact@v8.0.2
+        with:
+          artifact-ids: ${{ needs.prepare-update.outputs.artifact_id }}
+          path: ${{ runner.temp }}/copr-update-admitted
+          merge-multiple: true
+      - name: Reconcile release and project, make exactly one provider upload
+        id: submit
+        env:
+          GH_TOKEN: ${{ github.token }}
+          COPR_LOGIN: ${{ secrets.COPR_LOGIN }}
+          COPR_TOKEN: ${{ secrets.COPR_TOKEN }}
+          RELEASE_RUN_ID: ${{ needs.prepare-update.outputs.release_run_id }}
+          EXPECTED_SHA: ${{ needs.prepare-update.outputs.srpm_sha256 }}
+          FINGERPRINT: ${{ vars.COPR_UPDATE_KEY_FINGERPRINT }}
+          CATCH_UP: ${{ needs.prepare-update.outputs.catch_up }}
+        run: |
+          set -Eeuo pipefail
+          args=()
+          [[ "$CATCH_UP" == false ]] || args+=(--catch-up)
+          [[ "$GITHUB_REF" == refs/heads/main && "$GITHUB_RUN_ATTEMPT" == 1 ]]
+          RESULT=$(python3 scripts/copr_update_provider.py submit --release-run-id "$RELEASE_RUN_ID" \
+            --main-sha "$GITHUB_SHA" --delivery-id "$GITHUB_RUN_ID" --attempt "$GITHUB_RUN_ATTEMPT" \
+            --fingerprint "$FINGERPRINT" --directory "$RUNNER_TEMP/copr-update-admitted" \
+            --template packaging/rpm/cf-vigil.spec --expected-sha "$EXPECTED_SHA" "${args[@]}")
+          BUILD_ID=$(jq -er '.build_id' <<< "$RESULT")
+          [[ "$BUILD_ID" =~ ^[1-9][0-9]{0,19}$ ]]
+          printf 'build_id=%s\n' "$BUILD_ID" >> "$GITHUB_OUTPUT"
+      - name: Clean exact admitted artifact workspace
+        if: always()
+        run: |
+          set -Eeuo pipefail
+          OUT="$RUNNER_TEMP/copr-update-admitted"
+          if [[ -d "$OUT" && ! -L "$OUT" ]]; then
+            rm -f -- "$OUT"/cf-vigil-*-1.copr.src.rpm "$OUT"/cf-vigil-*-1.copr.src.rpm.sha256 "$OUT"/copr-prepared.json
+            rmdir "$OUT"
+          fi
+          test ! -e "$OUT" && test ! -L "$OUT"
+
+  verify-update:
+    name: Verify published COPR source and signed Fedora update
+    needs: [prepare-update, submit-update]
+    runs-on: ubuntu-24.04
+    timeout-minutes: 65
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # actions/checkout@v7.0.1
+        with:
+          ref: ${{ github.sha }}
+          persist-credentials: false
+      - name: Wait for bounded read-only provider and repository acceptance
+        id: verify
+        env:
+          GH_TOKEN: ${{ github.token }}
+          RELEASE_RUN_ID: ${{ needs.prepare-update.outputs.release_run_id }}
+          EXPECTED_SHA: ${{ needs.prepare-update.outputs.srpm_sha256 }}
+          BUILD_ID: ${{ needs.submit-update.outputs.build_id }}
+          FINGERPRINT: ${{ vars.COPR_UPDATE_KEY_FINGERPRINT }}
+          CATCH_UP: ${{ needs.prepare-update.outputs.catch_up }}
+        run: |
+          set -Eeuo pipefail
+          args=()
+          [[ "$CATCH_UP" == false ]] || args+=(--catch-up)
+          RESULT=$(python3 scripts/copr_update_provider.py verify --release-run-id "$RELEASE_RUN_ID" \
+            --main-sha "$GITHUB_SHA" --fingerprint "$FINGERPRINT" --build-id "$BUILD_ID" \
+            --expected-sha "$EXPECTED_SHA" "${args[@]}")
+          VERSION=$(jq -er '.version' <<< "$RESULT")
+          RPM_SHA=$(jq -er '.rpm_sha256' <<< "$RESULT")
+          [[ "$VERSION" =~ ^(0|[1-9][0-9]*)\.(0|[1-9][0-9]*)\.(0|[1-9][0-9]*)$ && "$RPM_SHA" =~ ^[a-f0-9]{64}$ ]]
+          printf 'version=%s\nrpm_sha256=%s\n' "$VERSION" "$RPM_SHA" >> "$GITHUB_OUTPUT"
+          printf 'Verified provider source and public metadata, native verification still required: %s\n' "$VERSION" >> "$GITHUB_STEP_SUMMARY"
+      - name: Verify native signed package installation through COPR
+        env:
+          VERSION: ${{ steps.verify.outputs.version }}
+          RPM_SHA: ${{ steps.verify.outputs.rpm_sha256 }}
+          KEY_FINGERPRINT: ${{ vars.COPR_UPDATE_KEY_FINGERPRINT }}
+        run: bash scripts/copr_native_acceptance.sh "$VERSION" "$RPM_SHA" "$KEY_FINGERPRINT"
+      - name: Record verified COPR delivery
+        env:
+          VERSION: ${{ steps.verify.outputs.version }}
+          BUILD_ID: ${{ needs.submit-update.outputs.build_id }}
+        run: |
+          printf 'COPR verified native delivery: version %s, build %s\n' "$VERSION" "$BUILD_ID" >> "$GITHUB_STEP_SUMMARY"
