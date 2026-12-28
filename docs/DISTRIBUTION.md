@@ -477,9 +477,46 @@ without credentials and never log the temporary signed URL or its query. The pro
 read directly from the canonical COPR origin without redirects. This does
 not change the pinned binary checksum, signature, repository or NEVRA gates.
 
-Later automatic dispatch and version updates require the verified first
-submission and explicit version-reconciliation contract. Expect and reconcile each
-enabled store independently against its actual version; a missing workflow,
-failed build or delayed provider acceptance is not implicit success. Preserve
-the verified direct hub and existing signing. See the [common distribution
+Routine updates of the already verified populated CFVigil project use the
+independent workflow only after an exact successful tag-push release, with
+current main, tag, repository, release metadata and the complete public
+manifest reconciled. Preserve the separately disabled empty-only first
+writer, its explicit first-attempt and prior-writer admission, and the
+read-only verification lane. The distinct routine writer is default-off
+and uses the existing protected COPR environment. Do not broaden provider
+permissions or bypass review requirements. The owner must independently
+pin the previously accepted public COPR key; missing or changed fingerprint
+blocks updates before submission.
+
+Admit only strict numeric upstream versions newer than every complete
+provider build and current public package. Require fully paginated and
+stable known project/build inventory, an existing succeeded baseline
+matching the repository metadata, no pending, unresolved, same/newer,
+conflicting or unexpected records, and exact Fedora target/network policy.
+Recheck current release provenance and exact prepared SRPM hash before
+the sole upload. Record the admission identity and bounded submission
+intent/receipt; an existing attempt, ambiguous response or unresolved
+earlier writer blocks another POST, including for a newer release.
+
+Read the signed package inventory from the canonical COPR metadata path
+through the same bounded provider HTTPS storage chain; verify compressed
+and uncompressed primary SHA-256, exact version and source/binary identity,
+and reject other origins and unexpected records. An upload or succeeded
+provider build is not publication. Verify exact returned build and uploaded
+source digest, current repository binary digest and the previously pinned
+signing key, then run the existing CFVigil install, reinstall, loader,
+owned-file, removal and synthetic data acceptance. A bounded read-only wait
+may end pending; later verification is read-only and never restarts upload.
+
+The one approved catch-up for the current previously published release may
+use the exact original successful tag run only after delivery-only changes
+are promoted to main. It is not a general historical release or manual retry
+lane. Refuse an unrelated source change between the published tag and main;
+unreleased application or sandbox work must not be promoted merely to
+activate delivery. Until the separate owner-approved publication and
+environment gates are satisfied, the source candidate performs no provider
+write. Expect and reconcile enabled stores independently against their
+actual versions; a missing workflow, failed build or delayed provider
+acceptance is not implicit success. Preserve the verified direct hub and
+existing signing. See the [common distribution
 contract](https://github.com/morozhenko-apps/security/blob/dev/docs/RELEASE_CONTRACT.md#multi-channel-distribution-and-public-download-metadata).
