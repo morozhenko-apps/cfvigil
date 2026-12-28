@@ -1,5 +1,5 @@
 name: COPR independent release delivery
-run-name: ${{ github.event_name == 'workflow_run' && format('COPR update {0}', github.event.workflow_run.id) || inputs.catch_up_update && format('COPR update {0}', inputs.release_run_id) || 'COPR independent release delivery' }}
+run-name: ${{ github.event_name == 'workflow_run' && format('COPR update {0}', github.event.workflow_run.id) || inputs.reconcile_delivery_id != '' && format('COPR reconcile {0} {1} {2}', inputs.reconcile_delivery_id, inputs.verify_build_id, inputs.release_run_id) || inputs.catch_up_update && format('COPR update {0}', inputs.release_run_id) || 'COPR independent release delivery' }}
 on:
   workflow_run:
     workflows: ['Protected CFVigil R2 release']
@@ -20,6 +20,11 @@ on:
         required: false
         type: boolean
         default: false
+      reconcile_delivery_id:
+        description: Failed routine delivery run to reconcile read-only (derive digest from writer metadata)
+        required: false
+        type: string
+        default: ''
       verify_build_id:
         description: Existing succeeded COPR build ID to verify without provider writes
         required: false
@@ -48,7 +53,7 @@ concurrency:
   cancel-in-progress: false
 jobs:
   prepare:
-    if: github.event_name == 'workflow_dispatch' && !inputs.catch_up_update && inputs.verify_build_id == ''
+    if: github.event_name == 'workflow_dispatch' && inputs.reconcile_delivery_id == '' && !inputs.catch_up_update && inputs.verify_build_id == ''
     name: Prepare verified source RPM (no provider submission)
     runs-on: ubuntu-24.04
     timeout-minutes: 20
@@ -118,7 +123,7 @@ jobs:
   submit-first:
     name: Submit first verified SRPM (not publication)
     needs: prepare
-    if: github.event_name == 'workflow_dispatch' && !inputs.catch_up_update && inputs.verify_build_id == '' && inputs.submit_first && github.ref == 'refs/heads/main' && github.run_attempt == 1 && vars.COPR_SUBMISSION_ENABLED == 'true'
+    if: github.event_name == 'workflow_dispatch' && inputs.reconcile_delivery_id == '' && !inputs.catch_up_update && inputs.verify_build_id == '' && inputs.submit_first && github.ref == 'refs/heads/main' && github.run_attempt == 1 && vars.COPR_SUBMISSION_ENABLED == 'true'
     environment: copr-release
     runs-on: ubuntu-24.04
     timeout-minutes: 10
@@ -176,7 +181,7 @@ jobs:
 
   verify-published:
     name: Verify published COPR source and signed native Fedora transaction
-    if: github.event_name == 'workflow_dispatch' && !inputs.catch_up_update && inputs.verify_build_id != ''
+    if: github.event_name == 'workflow_dispatch' && inputs.reconcile_delivery_id == '' && !inputs.catch_up_update && inputs.verify_build_id != ''
     runs-on: ubuntu-24.04
     timeout-minutes: 40
     steps:
@@ -219,7 +224,7 @@ jobs:
         github.event.workflow_run.conclusion == 'success' &&
         github.event.workflow_run.event == 'push' &&
         github.event.workflow_run.head_repository.full_name == github.repository) ||
-       (github.event_name == 'workflow_dispatch' && inputs.catch_up_update &&
+       (github.event_name == 'workflow_dispatch' && inputs.reconcile_delivery_id == '' && inputs.catch_up_update &&
         !inputs.submit_first && inputs.verify_build_id == '' &&
         inputs.verify_srpm_sha256 == '' && inputs.verify_rpm_sha256 == '' &&
         inputs.verify_key_fingerprint == ''))
@@ -296,7 +301,7 @@ jobs:
           test ! -e "$OUT" && test ! -L "$OUT"
 
   submit-update:
-    name: Submit strictly newer COPR release once (not publication)
+    name: ${{ format('COPR upload {0} {1}', needs.prepare-update.outputs.release_run_id, needs.prepare-update.outputs.srpm_sha256) }}
     needs: prepare-update
     if: github.ref == 'refs/heads/main' && vars.COPR_UPDATE_ENABLED == 'true'
     environment: copr-release
@@ -390,3 +395,72 @@ jobs:
           BUILD_ID: ${{ needs.submit-update.outputs.build_id }}
         run: |
           printf 'COPR verified native delivery: version %s, build %s\n' "$VERSION" "$BUILD_ID" >> "$GITHUB_STEP_SUMMARY"
+
+  reconcile-source:
+    name: Reconcile exact failed COPR update (read-only)
+    if: >-
+      github.repository == 'morozhenko-apps/cfvigil' &&
+      github.ref == 'refs/heads/main' && github.event_name == 'workflow_dispatch' &&
+      inputs.reconcile_delivery_id != '' && inputs.verify_build_id != '' &&
+      !inputs.submit_first && !inputs.catch_up_update &&
+      inputs.verify_srpm_sha256 == '' && inputs.verify_rpm_sha256 == '' &&
+      inputs.verify_key_fingerprint == ''
+    runs-on: ubuntu-24.04
+    timeout-minutes: 30
+    outputs:
+      version: ${{ steps.verify.outputs.version }}
+      srpm_sha256: ${{ steps.verify.outputs.srpm_sha256 }}
+      rpm_sha256: ${{ steps.verify.outputs.rpm_sha256 }}
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # actions/checkout@v7.0.1
+        with:
+          ref: ${{ github.sha }}
+          persist-credentials: false
+      - name: Verify exact failed writer and provider source
+        id: verify
+        env:
+          GH_TOKEN: ${{ github.token }}
+          RELEASE_RUN_ID: ${{ inputs.release_run_id }}
+          FAILED_DELIVERY: ${{ inputs.reconcile_delivery_id }}
+          BUILD_ID: ${{ inputs.verify_build_id }}
+          FINGERPRINT: ${{ vars.COPR_UPDATE_KEY_FINGERPRINT }}
+        run: |
+          set -Eeuo pipefail
+          [[ "$GITHUB_REF" == refs/heads/main && "$GITHUB_RUN_ATTEMPT" == 1 ]]
+          [[ "$RELEASE_RUN_ID" =~ ^[1-9][0-9]{0,19}$ && "$FAILED_DELIVERY" =~ ^[1-9][0-9]{0,19}$ &&
+             "$BUILD_ID" =~ ^[1-9][0-9]{0,19}$ && "$FINGERPRINT" =~ ^[A-F0-9]{40}$ ]]
+          RESULT=$(python3 scripts/copr_update_provider.py reconcile --release-run-id "$RELEASE_RUN_ID" \
+            --main-sha "$GITHUB_SHA" --fingerprint "$FINGERPRINT" --failed-delivery-id "$FAILED_DELIVERY" \
+            --build-id "$BUILD_ID")
+          VERSION=$(jq -er '.version' <<< "$RESULT")
+          SRPM_SHA=$(jq -er '.srpm_sha256' <<< "$RESULT")
+          RPM_SHA=$(jq -er '.rpm_sha256' <<< "$RESULT")
+          [[ "$VERSION" =~ ^(0|[1-9][0-9]*)\.(0|[1-9][0-9]*)\.(0|[1-9][0-9]*)$ &&
+             "$SRPM_SHA" =~ ^[a-f0-9]{64}$ && "$RPM_SHA" =~ ^[a-f0-9]{64}$ ]]
+          printf 'version=%s\nsrpm_sha256=%s\nrpm_sha256=%s\n' "$VERSION" "$SRPM_SHA" "$RPM_SHA" >> "$GITHUB_OUTPUT"
+  reconcile-native:
+    name: ${{ format('COPR reconciled native {0} {1} {2} {3} {4}', inputs.reconcile_delivery_id, inputs.verify_build_id, inputs.release_run_id, needs.reconcile-source.outputs.srpm_sha256, needs.reconcile-source.outputs.rpm_sha256) }}
+    needs: reconcile-source
+    runs-on: ubuntu-24.04
+    timeout-minutes: 45
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # actions/checkout@v7.0.1
+        with:
+          ref: ${{ github.sha }}
+          persist-credentials: false
+      - name: Verify native signed package installation through COPR
+        env:
+          VERSION: ${{ needs.reconcile-source.outputs.version }}
+          RPM_SHA: ${{ needs.reconcile-source.outputs.rpm_sha256 }}
+          KEY_FINGERPRINT: ${{ vars.COPR_UPDATE_KEY_FINGERPRINT }}
+        run: bash scripts/copr_native_acceptance.sh "$VERSION" "$RPM_SHA" "$KEY_FINGERPRINT"
+      - name: Record reconciled native delivery
+        env:
+          FAILED_DELIVERY: ${{ inputs.reconcile_delivery_id }}
+          RELEASE_RUN_ID: ${{ inputs.release_run_id }}
+          BUILD_ID: ${{ inputs.verify_build_id }}
+          SRPM_SHA: ${{ needs.reconcile-source.outputs.srpm_sha256 }}
+          RPM_SHA: ${{ needs.reconcile-source.outputs.rpm_sha256 }}
+        run: |
+          printf 'Verified read-only reconciliation: delivery %s release %s build %s source %s RPM %s\n' \
+            "$FAILED_DELIVERY" "$RELEASE_RUN_ID" "$BUILD_ID" "$SRPM_SHA" "$RPM_SHA" >> "$GITHUB_STEP_SUMMARY"

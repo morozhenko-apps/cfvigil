@@ -494,9 +494,17 @@ stable known project/build inventory, an existing succeeded baseline
 matching the repository metadata, no pending, unresolved, same/newer,
 conflicting or unexpected records, and exact Fedora target/network policy.
 Recheck current release provenance and exact prepared SRPM hash before
-the sole upload. Record the admission identity and bounded submission
-intent/receipt; an existing attempt, ambiguous response or unresolved
-earlier writer blocks another POST, including for a newer release.
+the sole upload. Record the release run and prepared SRPM digest in the
+authenticated writer job metadata and bounded intent receipt. An existing
+attempt for the same release or incomplete reconciliation blocks another
+POST. For earlier releases, a complete authenticated job inventory proving
+that both writers were skipped is no-write evidence, even when Actions
+reports aggregate success. A skipped upstream job or aggregate success
+alone is not writer evidence. The upload is attempted exactly once, even
+if the response is partial, lost or ambiguous. Bounded read-only inventory
+comparison against the complete pre-upload baseline may identify one new
+build compatible with the returned identity. Missing, contradictory,
+duplicate, foreign or unresolved records never establish no-write proof.
 
 Read the signed package inventory from the canonical COPR metadata path
 through the same bounded provider HTTPS storage chain; verify compressed
@@ -507,6 +515,18 @@ source digest, current repository binary digest and the previously pinned
 signing key, then run the existing CFVigil install, reinstall, loader,
 owned-file, removal and synthetic data acceptance. A bounded read-only wait
 may end pending; later verification is read-only and never restarts upload.
+
+If reconciliation cannot finish in the original run, a separate
+credential-free verification selects the exact failed writer and provider
+build. Re-derive release identity and expected SRPM digest from the writer's
+authenticated run/job metadata; verify through the same provider and native
+gates. The completed native job binds the failed writer, release, build and
+source/binary digests. A later update may proceed only with a unique
+matching trusted successful receipt and no writer in the verification run.
+A skipped, failed, cancelled, mismatched, replayed or foreign receipt never
+clears an unresolved writer. No historical exception or new durable receipt
+store is required. Only provider success plus public/native acceptance
+indicates verified delivery.
 
 A separately approved one-time catch-up for the current previously published
 release may use the exact original successful tag run only after delivery-only changes
