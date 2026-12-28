@@ -508,8 +508,8 @@ signing key, then run the existing CFVigil install, reinstall, loader,
 owned-file, removal and synthetic data acceptance. A bounded read-only wait
 may end pending; later verification is read-only and never restarts upload.
 
-The one approved catch-up for the current previously published release may
-use the exact original successful tag run only after delivery-only changes
+A separately approved one-time catch-up for the current previously published
+release may use the exact original successful tag run only after delivery-only changes
 are promoted to main. It is not a general historical release or manual retry
 lane. Refuse an unrelated source change between the published tag and main;
 unreleased application or sandbox work must not be promoted merely to
