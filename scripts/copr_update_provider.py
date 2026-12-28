@@ -53,7 +53,7 @@ MAX_META = 8 * 1024 * 1024
 MAX_BUILDS = 1000
 
 
-def exact_release(run_id, main_sha, catch_up, *, api=read_api, release=admit):
+def exact_release(run_id, main_sha, catch_up, *, recovery=False, api=read_api, release=admit):
     require(re.fullmatch(r"[1-9][0-9]{0,19}", run_id) and
             re.fullmatch(r"[a-f0-9]{40}", main_sha), "update-identity")
     raw, manifest, item = release(PRODUCT, REPOSITORY, run_id)
@@ -75,7 +75,10 @@ def exact_release(run_id, main_sha, catch_up, *, api=read_api, release=admit):
     require(metadata.get("tag_name") == manifest["tag"] and metadata.get("draft") is False and
             metadata.get("prerelease") is False and metadata.get("assets") == [],
             "update-release-metadata")
-    if catch_up:
+    if recovery:
+        require(not catch_up, "update-recovery-input")
+        ancestor(manifest["commit"], main_sha, api)
+    elif catch_up:
         require(run_id == CATCH_UP_RUN and manifest["version"] == CATCH_UP_VERSION and
                 manifest["commit"] == CATCH_UP_COMMIT, "update-catch-up")
         compare = api(f"repos/{REPOSITORY}/compare/{CATCH_UP_COMMIT}...{main_sha}")
@@ -92,61 +95,208 @@ def exact_release(run_id, main_sha, catch_up, *, api=read_api, release=admit):
     return raw, manifest, item
 
 
-def no_prior_attempt(run_id, delivery_id, attempt, main_sha, catch_up, *, api=read_api):
-    require(attempt == "1" and re.fullmatch(r"[1-9][0-9]{0,19}", delivery_id), "update-attempt")
-    title = f"COPR update {run_id}"
-    event = "workflow_dispatch" if catch_up else "workflow_run"
-    endpoint = f"repos/{REPOSITORY}/actions/runs/{delivery_id}"
-    own = api(endpoint)
-    require(own.get("id") == int(delivery_id) and own.get("run_attempt") == 1 and
-            own.get("event") == event and own.get("head_sha") == main_sha and
-            own.get("head_branch") == "main" and own.get("status") == "in_progress" and
-            own.get("path", "").split("@", 1)[0] == UPDATE_WORKFLOW and
-            own.get("display_title") == title and
-            (own.get("head_repository") or {}).get("full_name", "").lower() == REPOSITORY,
-            "update-delivery-identity")
+ID = r"[1-9][0-9]{0,19}"
+SHA = r"[a-f0-9]{64}"
+LEGACY_WRITER = "Submit strictly newer COPR release once (not publication)"
+FIRST_WRITER = "Submit first verified SRPM (not publication)"
+UPDATE_PREPARE = "Admit verified populated COPR release update (read-only)"
+UPDATE_NATIVE = "Verify published COPR source and signed Fedora update"
+LEGACY_NATIVE = "Verify published COPR source and signed Fedora transaction"
+RECOVER_SOURCE = "Reconcile exact failed COPR update (read-only)"
+WRITER = re.compile(rf"COPR upload ({ID}) ({SHA})")
+UPDATE_TITLE = re.compile(rf"COPR update ({ID})")
+RECOVERY_TITLE = re.compile(rf"COPR reconcile ({ID}) ({ID}) ({ID})")
+RECOVERY_NATIVE = re.compile(rf"COPR reconciled native ({ID}) ({ID}) ({ID}) ({SHA}) ({SHA})")
+
+
+def delivery_identity(row, run_id, *, completed=True):
+    require(isinstance(row, dict) and row.get("id") == int(run_id) and row.get("run_attempt") == 1 and
+            row.get("event") in {"workflow_run", "workflow_dispatch"} and
+            row.get("head_branch") == "main" and re.fullmatch(r"[a-f0-9]{40}", row.get("head_sha", "")) and
+            row.get("path", "").split("@", 1)[0] == UPDATE_WORKFLOW and
+            (row.get("head_repository") or {}).get("full_name", "").lower() == REPOSITORY and
+            row.get("status") == ("completed" if completed else "in_progress"), "update-delivery-identity")
+    return row
+
+
+def checked_jobs(run, api):
+    reply = api(f"repos/{REPOSITORY}/actions/runs/{run['id']}/jobs?filter=all&per_page=100")
+    rows = reply.get("jobs")
+    require(isinstance(rows, list) and 0 < len(rows) <= 100 and reply.get("total_count") == len(rows) and
+            all(isinstance(row, dict) and type(row.get("id")) is int and row["id"] > 0 and
+                row.get("run_id") == run["id"] and row.get("run_attempt") == 1 and
+                row.get("head_sha") == run["head_sha"] and row.get("status") == "completed" and
+                isinstance(row.get("name"), str) and isinstance(row.get("conclusion"), str)
+                for row in rows) and len({row["id"] for row in rows}) == len(rows) and
+            len({row["name"] for row in rows}) == len(rows), "update-previous-delivery-jobs")
+    return rows
+
+
+def update_writer(job):
+    return (job["name"] in {LEGACY_WRITER, "submit-update", "COPR upload"} or
+            job["name"].startswith("COPR upload "))
+
+
+def single_writer(jobs):
+    writers = [job for job in jobs if update_writer(job)]
+    require(len(writers) == 1, "update-previous-delivery-jobs")
+    return writers[0]
+
+
+def skipped_job(job):
+    steps = job.get("steps")
+    return (job["conclusion"] == "skipped" and isinstance(steps, list) and
+            all(isinstance(step, dict) and step.get("conclusion") == "skipped" for step in steps))
+
+
+def no_first_writer(jobs):
+    first = [job for job in jobs if job["name"] == FIRST_WRITER]
+    require(len(first) == 1 and skipped_job(first[0]), "update-previous-delivery-writer")
+
+
+def step_succeeded(job, name):
+    steps = job.get("steps")
+    require(isinstance(steps, list), "update-native-evidence")
+    found = [step for step in steps if isinstance(step, dict) and step.get("name") == name]
+    require(len(found) == 1 and found[0].get("conclusion") == "success", "update-native-evidence")
+
+
+def native_succeeded(job, name):
+    require(job.get("name") == name and job.get("conclusion") == "success", "update-native-evidence")
+    step_succeeded(job, "Verify native signed package installation through COPR")
+
+
+def run_read(run_id, api):
+    return delivery_identity(api(f"repos/{REPOSITORY}/actions/runs/{run_id}"), run_id)
+
+
+def ancestor(older, newer, api):
+    if older == newer:
+        return
+    compare = api(f"repos/{REPOSITORY}/compare/{older}...{newer}")
+    require(compare.get("status") == "ahead" and compare.get("behind_by") == 0 and
+            (compare.get("merge_base_commit") or {}).get("sha") == older, "update-receipt-ancestry")
+
+
+def writer_parameters(run, writer):
+    title = UPDATE_TITLE.fullmatch(run.get("display_title", ""))
+    match = WRITER.fullmatch(writer["name"])
+    require(title is not None and match is not None and title.group(1) == match.group(1),
+            "update-writer-provenance")
+    return match.group(1), match.group(2)
+
+
+def recovery_receipt(previous, writer, rows, current_main, api):
+    release_id, digest = writer_parameters(previous, writer)
+    candidates = []
+    for row in rows:
+        title = RECOVERY_TITLE.fullmatch(row["display_title"])
+        if title and title.group(1) == str(previous["id"]) and row.get("conclusion") == "success":
+            candidates.append((row, title))
+    require(len(candidates) == 1, "update-previous-delivery-unresolved")
+    row, title = candidates[0]
+    require(title.group(3) == release_id, "update-receipt-provenance")
+    proof = run_read(row["id"], api)
+    require(proof["event"] == "workflow_dispatch" and proof["display_title"] == row["display_title"] and
+            proof["conclusion"] == "success" and proof["id"] > previous["id"], "update-receipt-provenance")
+    ancestor(previous["head_sha"], proof["head_sha"], api)
+    ancestor(proof["head_sha"], current_main, api)
+    jobs = checked_jobs(proof, api)
+    native = [job for job in jobs if RECOVERY_NATIVE.fullmatch(job["name"])]
+    source = [job for job in jobs if job["name"] == RECOVER_SOURCE]
+    require(len(native) == 1 and len(source) == 1 and source[0]["conclusion"] == "success" and
+            all(job["conclusion"] == "skipped" for job in jobs if job not in (native[0], source[0])),
+            "update-receipt-jobs")
+    match = RECOVERY_NATIVE.fullmatch(native[0]["name"])
+    require(match.groups()[:4] == (str(previous["id"]), title.group(2), release_id, digest),
+            "update-receipt-provenance")
+    native_succeeded(native[0], native[0]["name"])
+    step_succeeded(source[0], "Verify exact failed writer and provider source")
+    return True
+
+
+def previous_resolved(row, rows, current_main, api):
+    previous = run_read(row["id"], api)
+    require(previous["display_title"] == row["display_title"], "update-previous-delivery-jobs")
+    jobs = checked_jobs(previous, api)
+    no_first_writer(jobs)
+    writer = single_writer(jobs)
+    if writer["conclusion"] == "skipped":
+        # A skipped job can yield aggregate workflow success. Use the complete
+        # authenticated job inventory, not the aggregate conclusion, as proof.
+        require(all(skipped_job(job) or job["name"] == UPDATE_PREPARE for job in jobs),
+                "update-previous-delivery-unresolved")
+        return
+    if previous["conclusion"] == "success":
+        writer_parameters(previous, writer)
+        natives = [job for job in jobs if job["name"] == UPDATE_NATIVE]
+        require(writer["conclusion"] == "success" and len(natives) == 1, "update-native-evidence")
+        native_succeeded(natives[0], UPDATE_NATIVE)
+        step_succeeded(natives[0], "Record verified COPR delivery")
+        return
+    require(writer["conclusion"] in {"failure", "cancelled", "success", "timed_out", "action_required"},
+            "update-previous-delivery-unresolved")
+    require(recovery_receipt(previous, writer, rows, current_main, api), "update-previous-delivery-unresolved")
+
+
+def workflow_inventory(*, api=read_api):
+    rows = []
     ids = set()
     total = None
-    own_seen = False
     for page in range(1, 11):
         reply = api(f"repos/{REPOSITORY}/actions/workflows/copr-release.yml/runs?per_page=100&page={page}")
-        rows = reply.get("workflow_runs")
+        page_rows = reply.get("workflow_runs")
         count = reply.get("total_count")
         require(type(count) is int and 0 < count <= 1000 and
-                (total is None or total == count) and isinstance(rows, list) and len(rows) <= 100,
+                (total is None or total == count) and isinstance(page_rows, list) and len(page_rows) <= 100,
                 "update-attempt-inventory")
         total = count
-        for row in rows:
+        for row in page_rows:
             require(isinstance(row, dict) and type(row.get("id")) is int and row["id"] > 0 and
                     row["id"] not in ids and isinstance(row.get("display_title"), str),
                     "update-attempt-inventory")
             ids.add(row["id"])
-            if row["id"] == int(delivery_id):
-                require(row["display_title"] == title, "update-attempt-inventory")
-                own_seen = True
-            else:
-                require(row["display_title"] != title, "update-previous-attempt")
-                previous_update = re.fullmatch(r"COPR update [1-9][0-9]{0,19}", row["display_title"])
-                if previous_update:
-                    require(row.get("status") == "completed", "update-concurrent-delivery")
-                    if row.get("conclusion") != "success":
-                        # Only provably skipped writer means no mutation was
-                        # attempted. Failure after writer admission must be
-                        # reconciled explicitly, not forgotten at a new tag.
-                        jobs = api(f"repos/{REPOSITORY}/actions/runs/{row['id']}/jobs?filter=all&per_page=100")
-                        job_rows = jobs.get("jobs")
-                        require(isinstance(job_rows, list) and jobs.get("total_count") == len(job_rows) <= 100,
-                                "update-previous-delivery-jobs")
-                        writers = [job for job in job_rows if isinstance(job, dict) and
-                                   job.get("name") == "Submit strictly newer COPR release once (not publication)"]
-                        require(len(writers) == 1 and writers[0].get("status") == "completed" and
-                                writers[0].get("conclusion") == "skipped" and
-                                row.get("run_attempt") == 1, "update-previous-delivery-unresolved")
+            rows.append(row)
         if len(ids) == total:
-            require(own_seen, "update-attempt-inventory")
-            return
-        require(len(rows) == 100 and len(ids) < total, "update-attempt-inventory")
+            return rows
+        require(len(page_rows) == 100 and len(ids) < total, "update-attempt-inventory")
     raise ValueError("update-attempt-inventory")
+
+
+def no_prior_attempt(run_id, delivery_id, attempt, main_sha, catch_up, *, api=read_api):
+    require(attempt == "1" and re.fullmatch(ID, delivery_id), "update-attempt")
+    title = f"COPR update {run_id}"
+    event = "workflow_dispatch" if catch_up else "workflow_run"
+    own = delivery_identity(api(f"repos/{REPOSITORY}/actions/runs/{delivery_id}"), delivery_id, completed=False)
+    require(own["event"] == event and own["head_sha"] == main_sha and own["display_title"] == title,
+            "update-delivery-identity")
+    rows = workflow_inventory(api=api)
+    require(len([row for row in rows if row["id"] == int(delivery_id) and row["display_title"] == title]) == 1,
+            "update-attempt-inventory")
+    for row in rows:
+        if row["id"] == int(delivery_id):
+            continue
+        require(row["display_title"] != title, "update-previous-attempt")
+        if UPDATE_TITLE.fullmatch(row["display_title"]):
+            require(row.get("status") == "completed", "update-concurrent-delivery")
+            previous_resolved(row, rows, main_sha, api)
+
+
+def recover_writer(delivery_id, release_id, build_id, current_main, *, api=read_api):
+    require(re.fullmatch(ID, delivery_id) and re.fullmatch(ID, release_id) and
+            re.fullmatch(ID, build_id) and re.fullmatch(r"[a-f0-9]{40}", current_main), "update-recovery-input")
+    previous = run_read(delivery_id, api)
+    require(previous["conclusion"] in {"failure", "cancelled", "timed_out", "action_required"} and
+            previous["display_title"] == f"COPR update {release_id}", "update-recovery-writer")
+    ancestor(previous["head_sha"], current_main, api)
+    jobs = checked_jobs(previous, api)
+    no_first_writer(jobs)
+    writer = single_writer(jobs)
+    require(writer["conclusion"] in {"failure", "cancelled", "success", "timed_out", "action_required"},
+            "update-recovery-writer")
+    recorded_release, digest = writer_parameters(previous, writer)
+    require(recorded_release == release_id, "update-writer-provenance")
+    return digest
 
 
 def mirror_artifact(url, expected_sha=None):
@@ -313,8 +463,76 @@ def key_check(fingerprint):
         require(fingerprints == [fingerprint], "update-key-mismatch")
 
 
+def compatible_response(row, version, build_id=None):
+    """Treat present contradictory fields as unsafe, not as absent fields."""
+    require(isinstance(row, dict), "update-response-shape")
+    actual_id = row.get("id")
+    require(actual_id is None or type(actual_id) is int and actual_id > 0, "update-response-identity")
+    require(build_id is None or actual_id in (None, build_id), "update-response-identity")
+    for field, expected in (("ownername", OWNER), ("projectname", PROJECTS[PRODUCT]),
+                            ("project_dirname", PROJECTS[PRODUCT])):
+        require(row.get(field) in (None, "", expected), "update-response-identity")
+    require(row.get("chroots") in (None, [], [CHROOT]), "update-response-identity")
+    require(row.get("state") in (None, "") or row["state"] in PENDING | FAILED | {"succeeded"},
+            "update-response-state")
+    source = row.get("source_package")
+    if source is not None:
+        require(isinstance(source, dict) and source.get("name") in (None, "", "cf-vigil") and
+                source.get("version") in (None, "", version + "-1.copr"), "update-response-source")
+        if actual_id is not None:
+            url = RESULTS + f"/srpm-builds/{actual_id}/cf-vigil-{version}-1.copr.src.rpm"
+            require(source.get("url") in (None, "", url), "update-response-source")
+    return actual_id
+
+
+def reconcile_submission(version, baseline, hinted_id, *, request=request_json,
+                         clock=time.monotonic, delay=time.sleep, max_wait=240):
+    """Read-only identification after the sole upload; absence is never no-write proof."""
+    old = {row["id"]: row for row in baseline}
+    require(len(old) == len(baseline) and (hinted_id is None or hinted_id not in old),
+            "update-response-identity")
+    deadline = clock() + max_wait
+    while True:
+        try:
+            rows = list_builds(PRODUCT, request)
+        except (OSError, ValueError, TypeError, KeyError, AttributeError):
+            rows = None
+        if rows is not None:
+            current = {row["id"]: row for row in rows}
+            require(len(current) == len(rows) and all(current.get(key) == value for key, value in old.items()),
+                    "update-post-inventory-changed")
+            new = set(current) - set(old)
+            require(len(new) <= 1, "update-post-duplicate")
+            if new:
+                ident = next(iter(new))
+                require(hinted_id is None or hinted_id == ident, "update-response-identity")
+                candidate = current[ident]
+                compatible_response(candidate, version, ident)
+                try:
+                    row = request(f"/build/{ident}")
+                except (OSError, ValueError, TypeError, KeyError, AttributeError):
+                    row = None
+                if isinstance(row, dict):
+                    compatible_response(row, version, ident)
+                    # Incomplete immediate response/readback is not proof.
+                    try:
+                        build_identity(row, PRODUCT)
+                    except (ValueError, TypeError, KeyError, AttributeError):
+                        row = None
+                    if row is not None:
+                        require(row["id"] == ident and row["state"] in PENDING | {"succeeded"},
+                                "update-build-state")
+                        return {"state": "submitted_not_verified", "version": version,
+                                "build_id": ident, "provider_state": row["state"]}
+        remaining = deadline - clock()
+        if remaining <= 0:
+            raise ValueError("update-submission-uncertain")
+        delay(min(30, remaining))
+
+
 def submit_update(version, filename, data, login, token, fingerprint, *, request=request_json,
-                  inventory=metadata_inventory, verify_key=key_check, final_admission, receipt):
+                  inventory=metadata_inventory, verify_key=key_check, final_admission, receipt,
+                  clock=time.monotonic, delay=time.sleep, max_wait=240):
     version_parts(version)
     require(filename == f"cf-vigil-{version}-1.copr.src.rpm" and isinstance(data, bytes) and
             0 < len(data) <= MAX_SOURCE_PACKAGE and data.startswith(b"\xed\xab\xee\xdb"),
@@ -336,22 +554,19 @@ def submit_update(version, filename, data, login, token, fingerprint, *, request
     mime, body = multipart(PRODUCT, filename, data)
     authorization = "Basic " + base64.b64encode((login + ":" + token).encode("ascii")).decode("ascii")
     receipt({"state": "submission_intent", "version": version, "srpm_sha256": hashlib.sha256(data).hexdigest()})
+    # This is the only mutation. Network/HTTP/decoding failures are ambiguous.
     try:
-        created = build_identity(request("/build/create/upload", data=body,
-                                         headers={"Authorization": authorization, "Content-Type": mime}), PRODUCT)
-        readback = build_identity(request(f"/build/{created['id']}"), PRODUCT)
-        require(readback["id"] == created["id"] and created["id"] not in {row["id"] for row in second},
-                "update-build-readback")
-        source = readback.get("source_package") or {}
-        require(isinstance(source, dict) and source.get("name") in (None, "", "cf-vigil") and
-                source.get("version") in (None, "", version + "-1.copr") and
-                readback["state"] in PENDING | FAILED | {"succeeded"}, "update-source-readback")
+        created = request("/build/create/upload", data=body,
+                          headers={"Authorization": authorization, "Content-Type": mime})
+    except (OSError, ValueError, TypeError, KeyError, AttributeError):
+        created = None
+    try:
+        hint = compatible_response(created, version) if isinstance(created, dict) else None
+        result = reconcile_submission(version, second, hint, request=request,
+                                      clock=clock, delay=delay, max_wait=max_wait)
     except (OSError, ValueError, TypeError, KeyError, AttributeError):
         receipt({"state": "submission_uncertain", "version": version})
-        # No retry or inference from a missing response.
-        raise ValueError("update-submission-uncertain") from None
-    result = {"state": "submitted_not_verified", "version": version,
-              "build_id": created["id"], "provider_state": readback["state"]}
+        raise
     receipt(result)
     return result
 
@@ -360,20 +575,39 @@ def await_publication(version, build_id, expected_sha, fingerprint, *, request=r
                       inventory=metadata_inventory, verify_key=key_check, verify_source=verify_source_upload,
                       clock=time.monotonic, delay=time.sleep, max_wait=1200):
     version_parts(version)
-    require(type(build_id) is int and build_id > 0 and re.fullmatch(r"[a-f0-9]{64}", expected_sha),
+    require(type(build_id) is int and build_id > 0 and re.fullmatch(SHA, expected_sha),
             "update-verify-input")
     verify_key(fingerprint)
     deadline = clock() + max_wait
+    source_verified = False
     while True:
-        row = build_identity(request(f"/build/{build_id}"), PRODUCT)
-        require(row["id"] == build_id and row["state"] in PENDING | {"succeeded"}, "update-build-state")
-        if row["state"] == "succeeded":
-            verify_source(PRODUCT, version, build_id, expected_sha, request=request)
-            _, current = inventory()
-            if version in current:
-                require(version_parts(version) == max(map(version_parts, current)), "update-public-version")
-                return {"state": "published_unverified_native", "version": version,
-                        "build_id": build_id, "rpm_sha256": current[version]}
+        try:
+            row = request(f"/build/{build_id}")
+        except (OSError, ValueError, TypeError, KeyError, AttributeError):
+            row = None
+        if isinstance(row, dict):
+            compatible_response(row, version, build_id)
+            try:
+                build_identity(row, PRODUCT)
+            except (ValueError, TypeError, KeyError, AttributeError):
+                row = None
+            if row is not None:
+                require(row["id"] == build_id and row["state"] in PENDING | {"succeeded"}, "update-build-state")
+                source = row.get("source_package") or {}
+                expected_url = RESULTS + f"/srpm-builds/{build_id}/cf-vigil-{version}-1.copr.src.rpm"
+                if (row["state"] == "succeeded" and source.get("name") == "cf-vigil" and
+                        source.get("version") == version + "-1.copr" and source.get("url") == expected_url):
+                    try:
+                        if not source_verified:
+                            verify_source(PRODUCT, version, build_id, expected_sha, request=request)
+                            source_verified = True
+                        _, current = inventory()
+                    except OSError:
+                        current = {}
+                    if version in current:
+                        require(version_parts(version) == max(map(version_parts, current)), "update-public-version")
+                        return {"state": "published_unverified_native", "version": version,
+                                "build_id": build_id, "rpm_sha256": current[version]}
         remaining = deadline - clock()
         if remaining <= 0:
             raise ValueError("update-publication-pending")
@@ -383,7 +617,7 @@ def await_publication(version, build_id, expected_sha, fingerprint, *, request=r
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
     sub = parser.add_subparsers(dest="command", required=True)
-    for command in ("admit", "submit", "verify"):
+    for command in ("admit", "submit", "verify", "reconcile"):
         part = sub.add_parser(command)
         part.add_argument("--release-run-id", required=True)
         part.add_argument("--main-sha", required=True)
@@ -399,9 +633,12 @@ def main():
         if command == "verify":
             part.add_argument("--build-id", type=int, required=True)
             part.add_argument("--expected-sha", required=True)
+        if command == "reconcile":
+            part.add_argument("--failed-delivery-id", required=True)
+            part.add_argument("--build-id", required=True)
     args = parser.parse_args()
     def exact():
-        return exact_release(args.release_run_id, args.main_sha, args.catch_up)
+        return exact_release(args.release_run_id, args.main_sha, args.catch_up, recovery=args.command == "reconcile")
     try:
         raw, manifest, _ = exact()
         if args.command in {"admit", "submit"}:
@@ -427,9 +664,14 @@ def main():
             result = submit_update(version, filename, data, os.environ.get("COPR_LOGIN", ""),
                                    os.environ.get("COPR_TOKEN", ""), args.fingerprint,
                                    final_admission=final_admission, receipt=receipt)
-        else:
+        elif args.command == "verify":
             result = await_publication(manifest["version"], args.build_id, args.expected_sha, args.fingerprint)
             require(read_pointer(PRODUCT) == raw, "update-pointer-changed")
+        else:
+            expected_sha = recover_writer(args.failed_delivery_id, args.release_run_id, args.build_id, args.main_sha)
+            result = await_publication(manifest["version"], int(args.build_id), expected_sha, args.fingerprint)
+            require(read_pointer(PRODUCT) == raw, "update-pointer-changed")
+            result["srpm_sha256"] = expected_sha
         print(json.dumps(result, sort_keys=True))
     except (ValueError, KeyError, TypeError, AttributeError, OSError, subprocess.SubprocessError) as error:
         # Never output provider payload, secret, exception body or request.

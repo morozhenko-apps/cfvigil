@@ -197,63 +197,177 @@ class UpdateTests(unittest.TestCase):
             altered=deepcopy(api);altered[listing]["total_count"]=3
             with self.assertRaises(ValueError):u.no_prior_attempt(rid,"19","1",sha,catch,api=altered.__getitem__)
 
-    def test_previous_unresolved_writer_blocks_all_new_tags(self):
-        own=dict(id=19,run_attempt=1,event="workflow_run",head_sha="a"*40,head_branch="main",status="in_progress",
-                 path=u.UPDATE_WORKFLOW,display_title="COPR update 17",head_repository={"full_name":u.REPOSITORY})
-        endpoint=f"repos/{u.REPOSITORY}/actions/runs/19"
+    def run_row(self, run_id, title, *, conclusion="failure", event="workflow_run", sha="a"*40, status="completed"):
+        return dict(id=run_id,run_attempt=1,event=event,head_sha=sha,head_branch="main",status=status,
+                    conclusion=conclusion,path=u.UPDATE_WORKFLOW,display_title=title,
+                    head_repository={"full_name":u.REPOSITORY})
+
+    def job(self, run, name, outcome, ident=1, steps=()):
+        return dict(id=ident,run_id=run["id"],run_attempt=1,head_sha=run["head_sha"],name=name,
+                    status="completed",conclusion=outcome,
+                    steps=[{"name":step,"conclusion":"success"} for step in steps])
+
+    def history_fixture(self, previous, jobs, additional=()):
+        own=self.run_row(99,"COPR update 17",status="in_progress",conclusion=None)
+        runs=[own,previous]+[row for row,_ in additional]
         listing=f"repos/{u.REPOSITORY}/actions/workflows/copr-release.yml/runs?per_page=100&page=1"
-        jobs=f"repos/{u.REPOSITORY}/actions/runs/18/jobs?filter=all&per_page=100"
-        previous=dict(id=18,display_title="COPR update 16",status="completed",conclusion="failure",run_attempt=1)
-        writer=dict(name="Submit strictly newer COPR release once (not publication)",status="completed",conclusion="skipped")
-        api={endpoint:own,listing:{"total_count":2,"workflow_runs":[own,previous]},jobs:{"total_count":1,"jobs":[writer]}}
-        u.no_prior_attempt("17","19","1","a"*40,False,api=api.__getitem__)
+        api={listing:{"total_count":len(runs),"workflow_runs":runs}}
+        for row,js in [(own,[]),(previous,jobs)]+list(additional):
+            api[f"repos/{u.REPOSITORY}/actions/runs/{row['id']}"]=row
+            api[f"repos/{u.REPOSITORY}/actions/runs/{row['id']}/jobs?filter=all&per_page=100"]={"total_count":len(js),"jobs":js}
+        return api
+
+    def verify_history(self, api):
+        return u.no_prior_attempt("17","99","1","a"*40,False,api=api.__getitem__)
+
+    def test_previous_unresolved_writer_blocks_all_new_tags(self):
+        previous=self.run_row(18,"COPR update 16")
+        writer=self.job(previous,"COPR upload 16 "+"a"*64,"skipped",2)
+        first=self.job(previous,u.FIRST_WRITER,"skipped",1)
+        api=self.history_fixture(previous,[first,writer])
+        self.verify_history(api)
         for conclusion in ("success","failure","cancelled"):
             writer["conclusion"]=conclusion
             with self.assertRaisesRegex(ValueError,"update-previous-delivery-unresolved"):
-                u.no_prior_attempt("17","19","1","a"*40,False,api=api.__getitem__)
+                self.verify_history(api)
         previous["status"]="in_progress"
         with self.assertRaisesRegex(ValueError,"update-concurrent-delivery"):
-            u.no_prior_attempt("17","19","1","a"*40,False,api=api.__getitem__)
+            self.verify_history(api)
         previous.update(status="completed",conclusion="success")
-        u.no_prior_attempt("17","19","1","a"*40,False,api=api.__getitem__)
+        writer["conclusion"]="success"
+        with self.assertRaisesRegex(ValueError,"update-native-evidence"):
+            self.verify_history(api)
+        native=self.job(previous,u.UPDATE_NATIVE,"success",3,("Verify native signed package installation through COPR","Record verified COPR delivery"))
+        self.verify_history(self.history_fixture(previous,[first,writer,native]))
 
-    def provider(self, *, ambiguous=False, changed=False, invalid=False):
-        calls=[]; records=[]
+    def test_skipped_writers_are_no_write_even_when_workflow_succeeds(self):
+        for conclusion in ("success", "failure", "cancelled", "skipped"):
+            for name in (u.LEGACY_WRITER, "submit-update", "COPR upload", "COPR upload  ",
+                         "COPR upload 16 " + "a" * 64):
+                with self.subTest(conclusion=conclusion, name=name):
+                    previous = self.run_row(18, "COPR update 16", conclusion=conclusion)
+                    first = self.job(previous, u.FIRST_WRITER, "skipped", 1)
+                    writer = self.job(previous, name, "skipped", 2)
+                    read_only = self.job(previous, u.UPDATE_PREPARE, "skipped", 3)
+                    native = self.job(previous, u.UPDATE_NATIVE, "skipped", 4)
+                    jobs = [first, writer, read_only, native]
+                    self.verify_history(self.history_fixture(previous, jobs))
+                    read_only["conclusion"] = "success"
+                    self.verify_history(self.history_fixture(previous, jobs))
+                    native["conclusion"] = "success"
+                    with self.assertRaisesRegex(ValueError, "update-previous-delivery-unresolved"):
+                        self.verify_history(self.history_fixture(previous, jobs))
+
+    def test_skipped_history_requires_exact_completed_no_write_inventory(self):
+        previous = self.run_row(18, "COPR update 16", conclusion="success")
+        first = self.job(previous, u.FIRST_WRITER, "skipped", 1)
+        writer = self.job(previous, "submit-update", "skipped", 2)
+        for jobs in ([writer], [first], [first, writer, self.job(previous, u.LEGACY_WRITER, "skipped", 3)],
+                     [first | {"conclusion": "success"}, writer],
+                     [first, writer | {"status": "in_progress"}],
+                     [first, writer | {"steps": [{"conclusion": "success"}]}],
+                     [first | {"steps": [{"conclusion": "success"}]}, writer],
+                     [first, writer, self.job(previous, "unknown writer", "success", 3)]):
+            with self.subTest(jobs=jobs), self.assertRaises(ValueError):
+                self.verify_history(self.history_fixture(previous, jobs))
+        previous["display_title"] = "COPR update 17"
+        with self.assertRaisesRegex(ValueError, "update-previous-attempt"):
+            self.verify_history(self.history_fixture(previous, [first, writer]))
+
+    def test_future_reconciliation_requires_unique_exact_digest_bound_native_receipt(self):
+        failed=self.run_row(18,"COPR update 16")
+        first=self.job(failed,u.FIRST_WRITER,"skipped",1)
+        writer=self.job(failed,"COPR upload 16 "+"a"*64,"failure",2)
+        proof=self.run_row(19,"COPR reconcile 18 123 16",event="workflow_dispatch",conclusion="success")
+        source=self.job(proof,u.RECOVER_SOURCE,"success",1,("Verify exact failed writer and provider source",))
+        name="COPR reconciled native 18 123 16 "+"a"*64+" "+"b"*64
+        native=self.job(proof,name,"success",2,("Verify native signed package installation through COPR",))
+        skipped=[self.job(proof,name,"skipped",ident) for ident,name in enumerate([u.FIRST_WRITER,"COPR upload  ",u.UPDATE_NATIVE],3)]
+        api=self.history_fixture(failed,[first,writer],[(proof,[source,native]+skipped)])
+        self.verify_history(api)
+        self.assertEqual(u.recover_writer("18","16","123","a"*40,api=api.__getitem__),"a"*64)
+        with self.assertRaises(ValueError):u.recover_writer("18","17","123","a"*40,api=api.__getitem__)
+        runs_path=f"repos/{u.REPOSITORY}/actions/workflows/copr-release.yml/runs?per_page=100&page=1"
+        native_path=f"repos/{u.REPOSITORY}/actions/runs/19/jobs?filter=all&per_page=100"
+        proof_path=f"repos/{u.REPOSITORY}/actions/runs/19"
+        for field,value in (("name",name.replace("a"*64,"c"*64)),("conclusion","failure"),
+                            ("name",name.replace("123","124")),("run_id",20),("run_attempt",2)):
+            altered=deepcopy(api);altered[native_path]["jobs"][1][field]=value
+            with self.assertRaises(ValueError):self.verify_history(altered)
+        for field,value in (("event","pull_request"),("head_branch","dev"),("display_title","COPR reconcile 18 123 17"),
+                            ("conclusion","failure"),("head_repository",{"full_name":"other/repo"})):
+            altered=deepcopy(api);altered[proof_path][field]=value
+            with self.assertRaises(ValueError):self.verify_history(altered)
+        altered=deepcopy(api);altered[native_path]["jobs"][2]["conclusion"]="success"
+        with self.assertRaises(ValueError):self.verify_history(altered)
+        altered=deepcopy(api);altered[runs_path]["workflow_runs"].append(proof|{"id":20});altered[runs_path]["total_count"]+=1
+        with self.assertRaisesRegex(ValueError,"update-previous-delivery-unresolved"):self.verify_history(altered)
+
+    def test_legacy_static_failed_writer_has_no_historical_exception(self):
+        previous = self.run_row(18, "COPR update 16")
+        first = self.job(previous, u.FIRST_WRITER, "skipped", 1)
+        writer = self.job(previous, u.LEGACY_WRITER, "failure", 2)
+        api = self.history_fixture(previous, [first, writer])
+        with self.assertRaisesRegex(ValueError, "update-writer-provenance"):
+            self.verify_history(api)
+        with self.assertRaisesRegex(ValueError, "update-writer-provenance"):
+            u.recover_writer("18", "16", "123", "a" * 40, api=api.__getitem__)
+
+    def provider(self, *, mode="normal"):
+        calls=[]; records=[]; now=[0]; seen_get=[0]
         old=self.row()
         pending=self.row("1.2.1","pending",8)
-        project=dict(ownername=OWNER,name="cfvigil",full_name=OWNER+"/cfvigil",
+        project=dict(ownername=OWNER,name=PROJECTS[u.PRODUCT],full_name=OWNER+"/"+PROJECTS[u.PRODUCT],
                      follow_fedora_branching=False,enable_net=False,chroot_repos={CHROOT:"fixture"})
         def request(path, **kwargs):
             calls.append(path)
             if path.startswith("/project?"):return project
             if path.startswith("/build/list?"):
-                return dict(meta=dict(limit=100,offset=0,order="id",order_type="DESC"),items=[old,pending] if changed and sum(p.startswith("/build/list?") for p in calls)>1 else [old])
+                posted="/build/create/upload" in calls
+                if mode=="changed" and sum(p.startswith("/build/list?") for p in calls)>1:rows=[pending,old]
+                elif not posted or mode=="missing":rows=[old]
+                elif mode=="duplicate":rows=[self.row("1.2.1","pending",9),pending,old]
+                elif mode=="drift":rows=[pending,old|{"state":"failed"}]
+                elif mode=="foreign-version":rows=[self.row("1.2.2","pending",8),old]
+                else:rows=[pending,old]
+                return dict(meta=dict(limit=100,offset=0,order="id",order_type="DESC"),items=rows)
             if path=="/build/create/upload":
-                if ambiguous:raise OSError("fixture ambiguous")
-                if invalid:return pending|{"projectname":"other"}
                 self.assertTrue(kwargs["headers"]["Authorization"].startswith("Basic "))
+                if mode=="ambiguous":raise OSError("fixture ambiguous")
+                if mode=="contradictory":return pending|{"projectname":"other"}
+                if mode=="prior-id":return {"id":7}
+                if mode=="wrong-id":return {"id":9}
+                if mode=="partial":return {"id":8}
+                if mode=="missing-id":return {}
                 return pending
-            if path=="/build/8":return pending
+            if path=="/build/8":
+                seen_get[0]+=1
+                if mode=="transient" and seen_get[0]==1:raise OSError("fixture GET")
+                if mode=="partial-get" and seen_get[0]==1:return {"id":8}
+                return pending
             raise AssertionError(path)
-        def submit(**kwargs):
+        def submit():
             return u.submit_update("1.2.1","cf-vigil-1.2.1-1.copr.src.rpm",b"\xed\xab\xee\xdbfixture",
                                    "synthetic-login","synthetic-token","A"*40,request=request,
                                    inventory=lambda:("fixture",{"1.2.0":"a"*64}),verify_key=lambda _:None,
-                                   final_admission=lambda:None, receipt=records.append,**kwargs)
+                                   final_admission=lambda:None, receipt=records.append,
+                                   clock=lambda:now[0],delay=lambda seconds:now.__setitem__(0,now[0]+seconds),max_wait=60)
         return submit,calls,records
 
-    def test_single_post_durable_intent_and_readback(self):
-        submit,calls,records=self.provider()
-        result=submit()
-        self.assertEqual(result,{"state":"submitted_not_verified","version":"1.2.1","build_id":8,"provider_state":"pending"})
-        self.assertEqual(calls.count("/build/create/upload"),1)
-        self.assertEqual(calls[-1],"/build/8")
-        self.assertEqual([x["state"] for x in records],["submission_intent","submitted_not_verified"])
+    def test_single_post_durable_intent_and_readback_normal_partial_ambiguous(self):
+        for mode in ("normal","ambiguous","partial","missing-id","transient","partial-get"):
+            submit,calls,records=self.provider(mode=mode)
+            result=submit()
+            self.assertEqual(result,{"state":"submitted_not_verified","version":"1.2.1","build_id":8,"provider_state":"pending"})
+            self.assertEqual(calls.count("/build/create/upload"),1)
+            self.assertEqual(calls[-1],"/build/8")
+            self.assertEqual([x["state"] for x in records],["submission_intent","submitted_not_verified"])
 
-    def test_concurrent_or_ambiguous_never_repost(self):
-        for opts,count in [({"changed":True},0),({"ambiguous":True},1),({"invalid":True},1)]:
-            submit,calls,records=self.provider(**opts)
-            with self.assertRaises(ValueError):submit()
+    def test_missing_duplicate_contradictory_or_concurrent_never_repost(self):
+        for mode,count in [("changed",0),("missing",1),("duplicate",1),("drift",1),
+                           ("foreign-version",1),("contradictory",1),("prior-id",1),("wrong-id",1)]:
+            submit,calls,records=self.provider(mode=mode)
+            with self.subTest(mode=mode),self.assertRaises(ValueError):submit()
             self.assertEqual(calls.count("/build/create/upload"),count)
             if count:self.assertEqual(records[-1]["state"],"submission_uncertain")
             else:self.assertEqual(records,[])
@@ -264,7 +378,9 @@ class UpdateTests(unittest.TestCase):
         def delay(seconds):times[0]+=seconds
         def request(path):
             calls.append(path)
-            return self.row("1.2.1","pending" if len(calls)==1 else "succeeded",8)
+            row=self.row("1.2.1","pending" if len(calls)==1 else "succeeded",8)
+            row["source_package"]["url"]=u.RESULTS+"/srpm-builds/8/cf-vigil-1.2.1-1.copr.src.rpm"
+            return row
         def verify(*args,**kwargs):records.append(args)
         result=u.await_publication("1.2.1",8,"a"*64,"A"*40,request=request,
             inventory=lambda:("fixture",{"1.2.1":"b"*64}),verify_key=lambda _:None,verify_source=verify,
@@ -286,6 +402,39 @@ class UpdateTests(unittest.TestCase):
                    clock=lambda:now[0],delay=delay,max_wait=120)
             self.assertEqual(calls.count("/build/8"),3 if state=="pending" else 1)
 
+    def test_succeeded_missing_source_metadata_waits_digest_mismatch_refused(self):
+        now=[0];calls=[];checks=[]
+        def request(path):
+            calls.append(path)
+            row=self.row("1.2.1","succeeded",8)
+            if len(calls)>1:row["source_package"]["url"]=u.RESULTS+"/srpm-builds/8/cf-vigil-1.2.1-1.copr.src.rpm"
+            return row
+        def verify(*args,**kwargs):
+            checks.append(args)
+            raise ValueError("provider-source-sha")
+        with self.assertRaisesRegex(ValueError,"provider-source-sha"):
+            u.await_publication("1.2.1",8,"a"*64,"A"*40,request=request,
+                inventory=lambda:("fixture",{"1.2.1":"b"*64}),verify_key=lambda _:None,
+                verify_source=verify,clock=lambda:now[0],delay=lambda x:now.__setitem__(0,now[0]+x),max_wait=120)
+        self.assertEqual(len(calls),2)
+        self.assertEqual(len(checks),1)
+
+    def test_delayed_public_repository_does_not_redownload_verified_source(self):
+        now=[0];checks=[];metadata=[]
+        def request(path):
+            row=self.row("1.2.1","succeeded",8)
+            row["source_package"]["url"]=u.RESULTS+"/srpm-builds/8/cf-vigil-1.2.1-1.copr.src.rpm"
+            return row
+        def inventory():
+            metadata.append(True)
+            return "fixture", {"1.2.0":"b"*64} if len(metadata)==1 else {"1.2.1":"c"*64}
+        result=u.await_publication("1.2.1",8,"a"*64,"A"*40,request=request,inventory=inventory,
+            verify_key=lambda _:None,verify_source=lambda *args,**kwargs:checks.append(args),
+            clock=lambda:now[0],delay=lambda x:now.__setitem__(0,now[0]+x),max_wait=120)
+        self.assertEqual(len(checks),1)
+        self.assertEqual(len(metadata),2)
+        self.assertEqual(result["rpm_sha256"],"c"*64)
+
     def test_workflow_automatic_exact_release_only_secrets_isolated_and_manual_catchup(self):
         import yaml
         w=yaml.load((Path(__file__).resolve().parents[1]/".github/workflows/copr-release.yml").read_text(),Loader=yaml.BaseLoader)
@@ -305,3 +454,15 @@ class UpdateTests(unittest.TestCase):
         self.assertIn("copr_native_acceptance.sh",str(verify))
         self.assertIn("GITHUB_RUN_ATTEMPT",str(submit))
         self.assertIn("COPR update {0}",w["run-name"])
+        self.assertIn("COPR reconcile {0} {1} {2}",w["run-name"])
+        self.assertIn("COPR upload {0} {1}",submit["name"])
+        for name in ("prepare","submit-first","verify-published","prepare-update"):
+            self.assertIn("inputs.reconcile_delivery_id == ''",jobs[name]["if"])
+        source=jobs["reconcile-source"];native=jobs["reconcile-native"]
+        for condition in ("!inputs.submit_first","!inputs.catch_up_update","inputs.verify_srpm_sha256 == ''","inputs.verify_rpm_sha256 == ''","inputs.verify_key_fingerprint == ''"):
+            self.assertIn(condition,source["if"])
+        self.assertNotIn("secrets.",str(source)+str(native))
+        self.assertNotIn("environment",source);self.assertNotIn("environment",native)
+        self.assertIn("copr_update_provider.py reconcile",str(source))
+        self.assertIn("COPR reconciled native {0} {1} {2} {3} {4}",native["name"])
+        self.assertIn("copr_native_acceptance.sh",str(native))

@@ -100,7 +100,7 @@ class ProductWorkflowContract(unittest.TestCase):
         workflow = yaml.load((root / '.github/workflows/copr-release.yml').read_text(), Loader=yaml.BaseLoader)
         self.assertEqual(set(workflow['on']), {'workflow_dispatch', 'workflow_run'})
         self.assertEqual(workflow['permissions'], {'contents':'read','actions':'read'})
-        self.assertEqual(set(workflow['jobs']), {'prepare','submit-first','status','verify-published','prepare-update','submit-update','verify-update'})
+        self.assertEqual(set(workflow['jobs']), {'prepare','submit-first','status','verify-published','prepare-update','submit-update','verify-update','reconcile-source','reconcile-native'})
         job = workflow['jobs']['prepare']
         self.assertNotIn('environment', job)
         self.assertNotIn('secrets.', str(job))
