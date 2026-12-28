@@ -98,14 +98,15 @@ class ProductWorkflowContract(unittest.TestCase):
         import yaml
         root = Path(__file__).resolve().parents[1]
         workflow = yaml.load((root / '.github/workflows/copr-release.yml').read_text(), Loader=yaml.BaseLoader)
-        self.assertEqual(set(workflow['on']), {'workflow_dispatch'})
+        self.assertEqual(set(workflow['on']), {'workflow_dispatch', 'workflow_run'})
         self.assertEqual(workflow['permissions'], {'contents':'read','actions':'read'})
-        self.assertEqual(set(workflow['jobs']), {'prepare','submit-first','status','verify-published'})
+        self.assertEqual(set(workflow['jobs']), {'prepare','submit-first','status','verify-published','prepare-update','submit-update','verify-update'})
         job = workflow['jobs']['prepare']
         self.assertNotIn('environment', job)
         self.assertNotIn('secrets.', str(job))
         self.assertNotIn('secrets.', str(workflow['jobs']['status']))
-        self.assertNotIn('workflow_run', str(workflow))
+        self.assertIn("github.event_name == 'workflow_dispatch'", job['if'])
+        self.assertIn('!inputs.catch_up_update', job['if'])
         steps = job['steps']
         admit_step = next(step for step in steps if 'copr_release_admission.py' in step.get('run',''))
         self.assertIn('--product CFVigil', admit_step['run'])
